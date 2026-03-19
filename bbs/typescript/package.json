@@ -1,0 +1,19 @@
+{
+  "name": "bbs-typescript",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "server": "tsx server.ts",
+    "client": "tsx client.ts"
+  },
+  "dependencies": {
+    "msgpackr": "^1.10.1",
+    "zeromq": "^6.0.0-beta.19"
+  },
+  "devDependencies": {
+    "tsx": "^4.7.0",
+    "typescript": "^5.4.5",
+    "@types/node": "^20.12.0"
+  }
+}

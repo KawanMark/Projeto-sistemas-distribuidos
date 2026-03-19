@@ -1,0 +1,171 @@
+services:
+
+  # ── Broker ──────────────────────────────────────────────────────────────────
+  broker:
+    build:
+      context: broker
+    container_name: bbs_broker
+
+  # ── Python servers ───────────────────────────────────────────────────────────
+  server_py_1:
+    build:
+      context: python
+    container_name: bbs_server_py_1
+    command: python /app/server.py
+    depends_on: [broker]
+    environment:
+      SERVER_ID: server_py_1
+      BROKER_BACKEND_ADDR: tcp://broker:5556
+      DATA_DIR: /app/data
+    volumes:
+      - vol_py_1:/app/data
+
+  server_py_2:
+    build:
+      context: python
+    container_name: bbs_server_py_2
+    command: python /app/server.py
+    depends_on: [broker]
+    environment:
+      SERVER_ID: server_py_2
+      BROKER_BACKEND_ADDR: tcp://broker:5556
+      DATA_DIR: /app/data
+    volumes:
+      - vol_py_2:/app/data
+
+  # ── Python clients ───────────────────────────────────────────────────────────
+  client_py_1:
+    build:
+      context: python
+    container_name: bbs_client_py_1
+    command: python /app/client.py
+    depends_on: [broker, server_py_1, server_py_2]
+    environment:
+      CLIENT_ID: client_py_1
+      USERNAME: bot_python_1
+      REQUEST_ADDR: tcp://broker:5555
+      CHANNEL_TO_CREATE: dev
+
+  client_py_2:
+    build:
+      context: python
+    container_name: bbs_client_py_2
+    command: python /app/client.py
+    depends_on: [broker, server_py_1, server_py_2]
+    environment:
+      CLIENT_ID: client_py_2
+      USERNAME: bot_python_2
+      REQUEST_ADDR: tcp://broker:5555
+      CHANNEL_TO_CREATE: qa
+
+  # ── Go servers ───────────────────────────────────────────────────────────────
+  server_go_1:
+    build:
+      context: go
+    container_name: bbs_server_go_1
+    command: /app/server
+    depends_on: [broker]
+    environment:
+      SERVER_ID: server_go_1
+      BROKER_BACKEND_ADDR: tcp://broker:5556
+      DATA_DIR: /app/data
+    volumes:
+      - vol_go_1:/app/data
+
+  server_go_2:
+    build:
+      context: go
+    container_name: bbs_server_go_2
+    command: /app/server
+    depends_on: [broker]
+    environment:
+      SERVER_ID: server_go_2
+      BROKER_BACKEND_ADDR: tcp://broker:5556
+      DATA_DIR: /app/data
+    volumes:
+      - vol_go_2:/app/data
+
+  # ── Go clients ───────────────────────────────────────────────────────────────
+  client_go_1:
+    build:
+      context: go
+    container_name: bbs_client_go_1
+    command: /app/client
+    depends_on: [broker, server_go_1, server_go_2]
+    environment:
+      CLIENT_ID: client_go_1
+      USERNAME: bot_go_1
+      REQUEST_ADDR: tcp://broker:5555
+      CHANNEL_TO_CREATE: backend
+
+  client_go_2:
+    build:
+      context: go
+    container_name: bbs_client_go_2
+    command: /app/client
+    depends_on: [broker, server_go_1, server_go_2]
+    environment:
+      CLIENT_ID: client_go_2
+      USERNAME: bot_go_2
+      REQUEST_ADDR: tcp://broker:5555
+      CHANNEL_TO_CREATE: frontend
+
+  # ── TypeScript servers ───────────────────────────────────────────────────────
+  server_ts_1:
+    build:
+      context: typescript
+    container_name: bbs_server_ts_1
+    command: npx ts-node /app/server.ts
+    depends_on: [broker]
+    environment:
+      SERVER_ID: server_ts_1
+      BROKER_BACKEND_ADDR: tcp://broker:5556
+      DATA_DIR: /app/data
+    volumes:
+      - vol_ts_1:/app/data
+
+  server_ts_2:
+    build:
+      context: typescript
+    container_name: bbs_server_ts_2
+    command: npx ts-node /app/server.ts
+    depends_on: [broker]
+    environment:
+      SERVER_ID: server_ts_2
+      BROKER_BACKEND_ADDR: tcp://broker:5556
+      DATA_DIR: /app/data
+    volumes:
+      - vol_ts_2:/app/data
+
+  # ── TypeScript clients ───────────────────────────────────────────────────────
+  client_ts_1:
+    build:
+      context: typescript
+    container_name: bbs_client_ts_1
+    command: npx ts-node /app/client.ts
+    depends_on: [broker, server_ts_1, server_ts_2]
+    environment:
+      CLIENT_ID: client_ts_1
+      USERNAME: bot_typescript_1
+      REQUEST_ADDR: tcp://broker:5555
+      CHANNEL_TO_CREATE: ops
+
+  client_ts_2:
+    build:
+      context: typescript
+    container_name: bbs_client_ts_2
+    command: npx ts-node /app/client.ts
+    depends_on: [broker, server_ts_1, server_ts_2]
+    environment:
+      CLIENT_ID: client_ts_2
+      USERNAME: bot_typescript_2
+      REQUEST_ADDR: tcp://broker:5555
+      CHANNEL_TO_CREATE: sec
+
+volumes:
+  vol_py_1:
+  vol_py_2:
+  vol_go_1:
+  vol_go_2:
+  vol_ts_1:
+  vol_ts_2:
