@@ -1,5 +1,5 @@
 import { pack, unpack } from "msgpackr";
-import { Request } from "zeromq";
+import { Request, Subscriber } from "zeromq";
 
 function nowISO(): string {
   return new Date().toISOString().replace(/(\.\d{3})\d*Z/, "$1Z");
@@ -17,6 +17,22 @@ function mkRequest(action: string, clientID: string, extra: Record<string, unkno
   return { version: 1, type: "request", action, timestamp: nowISO(), client_id: clientID, ...extra };
 }
 
+function randomChannel(clientID: string): string {
+  return `ch_${clientID}_${Math.floor(Math.random() * 900) + 100}`;
+}
+
+function randomMessage(): string {
+  const samples = [
+    "bom dia time",
+    "deploy concluido",
+    "alguem revisa PR",
+    "testes passaram",
+    "monitoramento estavel",
+    "nova issue aberta"
+  ];
+  return `${samples[Math.floor(Math.random() * samples.length)]} #${Math.floor(Math.random() * 9000) + 1000}`;
+}
+
 async function sendRecv(sock: Request, req: Record<string, unknown>, clientID: string): Promise<Record<string, unknown>> {
   console.log(`[CLIENT:${clientID}] SEND`, req);
   await sock.send(pack(req));
@@ -26,46 +42,110 @@ async function sendRecv(sock: Request, req: Record<string, unknown>, clientID: s
   return rep;
 }
 
+function channelsFromResponse(rep: Record<string, unknown>): string[] {
+  if (rep["status"] !== "ok") {
+    return [];
+  }
+  const raw = rep["channels"];
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  return raw.map(String);
+}
+
+async function subscriberLoop(subSock: Subscriber, clientID: string, subscriptions: Set<string>) {
+  for await (const [topicRaw, payloadRaw] of subSock) {
+    const topic = topicRaw.toString();
+    if (!subscriptions.has(topic)) {
+      continue;
+    }
+    const payload = unpack(payloadRaw) as Record<string, unknown>;
+    const message = String(payload["message"] ?? "");
+    const sentAt = String(payload["timestamp"] ?? "");
+    const receivedAt = nowISO();
+    console.log(`[CLIENT:${clientID}] PUB_RECV channel=${topic} message=${message} sent_at=${sentAt} received_at=${receivedAt}`);
+  }
+}
+
 async function main() {
   const clientID = envOr("CLIENT_ID", "client_ts_1");
-  const username  = envOr("USERNAME", "bot_typescript");
-  const addr      = envOr("REQUEST_ADDR", "tcp://broker:5555");
-  const channel   = envOr("CHANNEL_TO_CREATE", "ts");
+  const username = envOr("USERNAME", "bot_typescript");
+  const reqAddr = envOr("REQUEST_ADDR", "tcp://broker:5555");
+  const subAddr = envOr("SUB_ADDR", "tcp://pubsub_proxy:5558");
 
   await sleep(3000);
 
-  const sock = new Request();
-  await sock.connect(addr);
-  console.log(`[CLIENT:${clientID}] connected=${addr}`);
+  const reqSock = new Request();
+  await reqSock.connect(reqAddr);
 
-  // Login com retry
+  const subSock = new Subscriber();
+  await subSock.connect(subAddr);
+
+  console.log(`[CLIENT:${clientID}] connected_req=${reqAddr}`);
+  console.log(`[CLIENT:${clientID}] connected_sub=${subAddr}`);
+
   let logged = false;
   for (let i = 1; i <= 5; i++) {
-    const rep = await sendRecv(sock, mkRequest("login", clientID, { username }), clientID);
-    if (rep["status"] === "ok") { logged = true; break; }
+    const rep = await sendRecv(reqSock, mkRequest("login", clientID, { username }), clientID);
+    if (rep["status"] === "ok") {
+      logged = true;
+      break;
+    }
     console.log(`[CLIENT:${clientID}] login retry=${i}`);
     await sleep(500);
   }
+
   if (!logged) {
     console.log(`[CLIENT:${clientID}] login failed after 5 attempts`);
     process.exit(1);
   }
 
-  // Listar canais
-  const repList = await sendRecv(sock, mkRequest("list_channels", clientID), clientID);
-  const channels: string[] = repList["status"] === "ok"
-    ? ((repList["channels"] as unknown[]) ?? []).map(String)
-    : [];
+  const subscriptions = new Set<string>();
+  void subscriberLoop(subSock, clientID, subscriptions);
 
-  // Criar canal se não existir
-  if (channels.includes(channel)) {
-    console.log(`[CLIENT:${clientID}] channel '${channel}' already exists`);
-  } else {
-    await sendRecv(sock, mkRequest("create_channel", clientID, { channel }), clientID);
+  let repList = await sendRecv(reqSock, mkRequest("list_channels", clientID), clientID);
+  let channels = channelsFromResponse(repList);
+
+  if (channels.length < 5) {
+    const createdChannel = randomChannel(clientID);
+    const repCreate = await sendRecv(reqSock, mkRequest("create_channel", clientID, { channel: createdChannel }), clientID);
+    if (repCreate["status"] === "ok") {
+      channels.push(createdChannel);
+    }
   }
 
-  console.log(`[CLIENT:${clientID}] done`);
-  process.exit(0);
+  while (subscriptions.size < 3) {
+    repList = await sendRecv(reqSock, mkRequest("list_channels", clientID), clientID);
+    channels = channelsFromResponse(repList);
+    if (channels.length === 0) {
+      break;
+    }
+    const candidates = channels.filter(c => !subscriptions.has(c));
+    if (candidates.length === 0) {
+      break;
+    }
+    const channel = candidates[Math.floor(Math.random() * candidates.length)];
+    subSock.subscribe(channel);
+    subscriptions.add(channel);
+    console.log(`[CLIENT:${clientID}] SUBSCRIBE channel=${channel}`);
+    await sleep(200);
+  }
+
+  while (true) {
+    repList = await sendRecv(reqSock, mkRequest("list_channels", clientID), clientID);
+    channels = channelsFromResponse(repList);
+    if (channels.length === 0) {
+      await sleep(1000);
+      continue;
+    }
+
+    const channel = channels[Math.floor(Math.random() * channels.length)];
+    for (let i = 0; i < 10; i++) {
+      const message = randomMessage();
+      await sendRecv(reqSock, mkRequest("publish_message", clientID, { channel, message }), clientID);
+      await sleep(1000);
+    }
+  }
 }
 
 main().catch(err => { console.error(err); process.exit(1); });

@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"fmt"
+	"math/rand"
 	"os"
+	"sync"
 	"time"
 
 	zmq4 "github.com/go-zeromq/zmq4"
@@ -56,27 +58,112 @@ func sendRecv(sock zmq4.Socket, req map[string]interface{}, clientID string) (ma
 	return rep, nil
 }
 
+func channelsFromResponse(rep map[string]interface{}) []string {
+	channels := make([]string, 0)
+	raw, ok := rep["channels"]
+	if !ok {
+		return channels
+	}
+	list, ok := raw.([]interface{})
+	if !ok {
+		return channels
+	}
+	for _, v := range list {
+		if s, ok := v.(string); ok {
+			channels = append(channels, s)
+		}
+	}
+	return channels
+}
+
+func contains(list []string, target string) bool {
+	for _, v := range list {
+		if v == target {
+			return true
+		}
+	}
+	return false
+}
+
+func randomChannel(clientID string) string {
+	return fmt.Sprintf("ch_%s_%d", clientID, rand.Intn(900)+100)
+}
+
+func randomMessage() string {
+	samples := []string{
+		"bom dia time",
+		"deploy concluido",
+		"alguem revisa PR",
+		"testes passaram",
+		"monitoramento estavel",
+		"nova issue aberta",
+	}
+	return fmt.Sprintf("%s #%d", samples[rand.Intn(len(samples))], rand.Intn(9000)+1000)
+}
+
+func subscriberLoop(subSock zmq4.Socket, clientID string, mu *sync.Mutex, subscriptions *[]string) {
+	for {
+		msg, err := subSock.Recv()
+		if err != nil {
+			fmt.Printf("[CLIENT:%s] sub recv error=%v\n", clientID, err)
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		if len(msg.Frames) < 2 {
+			continue
+		}
+		topic := string(msg.Frames[0])
+
+		mu.Lock()
+		allowed := contains(*subscriptions, topic)
+		mu.Unlock()
+		if !allowed {
+			continue
+		}
+
+		var payload map[string]interface{}
+		if err := msgpack.Unmarshal(msg.Frames[1], &payload); err != nil {
+			fmt.Printf("[CLIENT:%s] sub decode error=%v\n", clientID, err)
+			continue
+		}
+
+		sentAt, _ := payload["timestamp"].(string)
+		message, _ := payload["message"].(string)
+		receivedAt := nowISO()
+		fmt.Printf("[CLIENT:%s] PUB_RECV channel=%s message=%s sent_at=%s received_at=%s\n", clientID, topic, message, sentAt, receivedAt)
+	}
+}
+
 func main() {
+	rand.Seed(time.Now().UnixNano())
+
 	clientID := envOr("CLIENT_ID", "client_go_1")
-	username  := envOr("USERNAME", "bot_go")
-	addr      := envOr("REQUEST_ADDR", "tcp://broker:5555")
-	channel   := envOr("CHANNEL_TO_CREATE", "go")
+	username := envOr("USERNAME", "bot_go")
+	reqAddr := envOr("REQUEST_ADDR", "tcp://broker:5555")
+	subAddr := envOr("SUB_ADDR", "tcp://pubsub_proxy:5558")
 
 	time.Sleep(3 * time.Second)
 
-	sock := zmq4.NewReq(context.Background())
-	defer sock.Close()
-
-	if err := sock.Dial(addr); err != nil {
-		fmt.Fprintf(os.Stderr, "dial error: %v\n", err)
+	reqSock := zmq4.NewReq(context.Background())
+	defer reqSock.Close()
+	if err := reqSock.Dial(reqAddr); err != nil {
+		fmt.Fprintf(os.Stderr, "req dial error: %v\n", err)
 		os.Exit(1)
 	}
-	fmt.Printf("[CLIENT:%s] connected=%s\n", clientID, addr)
 
-	// Login com retry
+	subSock := zmq4.NewSub(context.Background())
+	defer subSock.Close()
+	if err := subSock.Dial(subAddr); err != nil {
+		fmt.Fprintf(os.Stderr, "sub dial error: %v\n", err)
+		os.Exit(1)
+	}
+
+	fmt.Printf("[CLIENT:%s] connected_req=%s\n", clientID, reqAddr)
+	fmt.Printf("[CLIENT:%s] connected_sub=%s\n", clientID, subAddr)
+
 	logged := false
 	for i := 1; i <= 5; i++ {
-		rep, err := sendRecv(sock, mkRequest("login", clientID, map[string]interface{}{"username": username}), clientID)
+		rep, err := sendRecv(reqSock, mkRequest("login", clientID, map[string]interface{}{"username": username}), clientID)
 		if err == nil {
 			if status, _ := rep["status"].(string); status == "ok" {
 				logged = true
@@ -91,31 +178,88 @@ func main() {
 		return
 	}
 
-	// Listar canais
-	repList, err := sendRecv(sock, mkRequest("list_channels", clientID, nil), clientID)
+	mu := &sync.Mutex{}
+	subscriptions := make([]string, 0)
+	go subscriberLoop(subSock, clientID, mu, &subscriptions)
+
+	repList, err := sendRecv(reqSock, mkRequest("list_channels", clientID, nil), clientID)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[CLIENT:%s] list_channels error: %v\n", clientID, err)
 		return
 	}
+	channels := channelsFromResponse(repList)
 
-	// Verificar se canal já existe
-	exists := false
-	if rawChannels, ok := repList["channels"]; ok {
-		if chList, ok := rawChannels.([]interface{}); ok {
-			for _, c := range chList {
-				if s, ok := c.(string); ok && s == channel {
-					exists = true
-					break
-				}
+	if len(channels) < 5 {
+		createdChannel := randomChannel(clientID)
+		repCreate, err := sendRecv(reqSock, mkRequest("create_channel", clientID, map[string]interface{}{"channel": createdChannel}), clientID)
+		if err == nil {
+			if status, _ := repCreate["status"].(string); status == "ok" {
+				channels = append(channels, createdChannel)
 			}
 		}
 	}
 
-	if exists {
-		fmt.Printf("[CLIENT:%s] channel '%s' already exists\n", clientID, channel)
-	} else {
-		sendRecv(sock, mkRequest("create_channel", clientID, map[string]interface{}{"channel": channel}), clientID)
+	for {
+		mu.Lock()
+		currSubsCount := len(subscriptions)
+		mu.Unlock()
+		if currSubsCount >= 3 {
+			break
+		}
+
+		repList, err = sendRecv(reqSock, mkRequest("list_channels", clientID, nil), clientID)
+		if err == nil {
+			channels = channelsFromResponse(repList)
+		}
+		if len(channels) == 0 {
+			break
+		}
+
+		candidates := make([]string, 0)
+		mu.Lock()
+		for _, c := range channels {
+			if !contains(subscriptions, c) {
+				candidates = append(candidates, c)
+			}
+		}
+		mu.Unlock()
+
+		if len(candidates) == 0 {
+			break
+		}
+
+		channel := candidates[rand.Intn(len(candidates))]
+		if err := subSock.SetOption(zmq4.OptionSubscribe, channel); err != nil {
+			fmt.Printf("[CLIENT:%s] subscribe error channel=%s err=%v\n", clientID, channel, err)
+			continue
+		}
+
+		mu.Lock()
+		subscriptions = append(subscriptions, channel)
+		mu.Unlock()
+
+		fmt.Printf("[CLIENT:%s] SUBSCRIBE channel=%s\n", clientID, channel)
+		time.Sleep(200 * time.Millisecond)
 	}
 
-	fmt.Printf("[CLIENT:%s] done\n", clientID)
+	for {
+		repList, err = sendRecv(reqSock, mkRequest("list_channels", clientID, nil), clientID)
+		if err == nil {
+			channels = channelsFromResponse(repList)
+		}
+		if len(channels) == 0 {
+			time.Sleep(1 * time.Second)
+			continue
+		}
+
+		channel := channels[rand.Intn(len(channels))]
+		for i := 0; i < 10; i++ {
+			message := randomMessage()
+			_, _ = sendRecv(reqSock, mkRequest("publish_message", clientID, map[string]interface{}{
+				"channel": channel,
+				"message": message,
+			}), clientID)
+			time.Sleep(1 * time.Second)
+		}
+	}
 }

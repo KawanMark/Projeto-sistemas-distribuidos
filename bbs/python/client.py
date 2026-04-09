@@ -1,5 +1,7 @@
 import datetime
 import os
+import random
+import threading
 import time
 
 import msgpack
@@ -30,24 +32,57 @@ def send_recv(sock, req, client_id):
     return rep
 
 
+def random_channel(client_id):
+    return f"ch_{client_id}_{random.randint(100, 999)}"
+
+
+def random_message():
+    samples = [
+        "bom dia time",
+        "deploy concluido",
+        "alguem revisa PR",
+        "testes passaram",
+        "monitoramento estavel",
+        "nova issue aberta",
+    ]
+    return random.choice(samples) + f" #{random.randint(1000, 9999)}"
+
+
+def sub_listener(sub_sock, client_id):
+    while True:
+        topic_raw, payload_raw = sub_sock.recv_multipart()
+        topic = topic_raw.decode("utf-8")
+        received_at = now_iso()
+        payload = msgpack.unpackb(payload_raw, raw=False)
+        sent_at = payload.get("timestamp", "")
+        message = payload.get("message", "")
+        print(
+            f"[CLIENT:{client_id}] PUB_RECV channel={topic} message={message} sent_at={sent_at} received_at={received_at}",
+            flush=True,
+        )
+
+
 def main():
     client_id = os.getenv("CLIENT_ID", "client_py_1")
     username = os.getenv("USERNAME", "bot_python")
-    addr = os.getenv("REQUEST_ADDR", "tcp://broker:5555")
-    channel = os.getenv("CHANNEL_TO_CREATE", "dev")
+    req_addr = os.getenv("REQUEST_ADDR", "tcp://broker:5555")
+    sub_addr = os.getenv("SUB_ADDR", "tcp://pubsub_proxy:5558")
 
-    # Wait for servers to connect to the broker
     time.sleep(3)
 
     ctx = zmq.Context()
-    sock = ctx.socket(zmq.REQ)
-    sock.connect(addr)
-    print(f"[CLIENT:{client_id}] connected={addr}", flush=True)
+    req_sock = ctx.socket(zmq.REQ)
+    req_sock.connect(req_addr)
 
-    # Login (retry on error)
+    sub_sock = ctx.socket(zmq.SUB)
+    sub_sock.connect(sub_addr)
+
+    print(f"[CLIENT:{client_id}] connected_req={req_addr}", flush=True)
+    print(f"[CLIENT:{client_id}] connected_sub={sub_addr}", flush=True)
+
     logged = False
     for i in range(1, 6):
-        rep = send_recv(sock, mk_request("login", client_id, username=username), client_id)
+        rep = send_recv(req_sock, mk_request("login", client_id, username=username), client_id)
         if rep.get("status") == "ok":
             logged = True
             break
@@ -58,17 +93,44 @@ def main():
         print(f"[CLIENT:{client_id}] login failed after 5 attempts", flush=True)
         return
 
-    # List channels
-    rep_list = send_recv(sock, mk_request("list_channels", client_id), client_id)
+    listener = threading.Thread(target=sub_listener, args=(sub_sock, client_id), daemon=True)
+    listener.start()
+
+    rep_list = send_recv(req_sock, mk_request("list_channels", client_id), client_id)
     channels = rep_list.get("channels", []) if rep_list.get("status") == "ok" else []
 
-    # Create channel if it doesn't exist
-    if channel in channels:
-        print(f"[CLIENT:{client_id}] channel '{channel}' already exists", flush=True)
-    else:
-        send_recv(sock, mk_request("create_channel", client_id, channel=channel), client_id)
+    if len(channels) < 5:
+        created_channel = random_channel(client_id)
+        rep_create = send_recv(req_sock, mk_request("create_channel", client_id, channel=created_channel), client_id)
+        if rep_create.get("status") == "ok":
+            channels.append(created_channel)
 
-    print(f"[CLIENT:{client_id}] done", flush=True)
+    subscriptions = set()
+    while len(subscriptions) < 3:
+        rep_list = send_recv(req_sock, mk_request("list_channels", client_id), client_id)
+        channels = rep_list.get("channels", []) if rep_list.get("status") == "ok" else channels
+        if not channels:
+            break
+        candidates = [c for c in channels if c not in subscriptions]
+        if not candidates:
+            break
+        channel = random.choice(candidates)
+        sub_sock.setsockopt_string(zmq.SUBSCRIBE, channel)
+        subscriptions.add(channel)
+        print(f"[CLIENT:{client_id}] SUBSCRIBE channel={channel}", flush=True)
+        time.sleep(0.2)
+
+    while True:
+        rep_list = send_recv(req_sock, mk_request("list_channels", client_id), client_id)
+        channels = rep_list.get("channels", []) if rep_list.get("status") == "ok" else channels
+        if not channels:
+            time.sleep(1)
+            continue
+        channel = random.choice(channels)
+        for _ in range(10):
+            msg = random_message()
+            send_recv(req_sock, mk_request("publish_message", client_id, channel=channel, message=msg), client_id)
+            time.sleep(1)
 
 
 if __name__ == "__main__":

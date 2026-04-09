@@ -5,5 +5,6 @@ WORKDIR /app
 RUN pip install --no-cache-dir pyzmq
 
 COPY broker.py /app/broker.py
+COPY pubsub_proxy.py /app/pubsub_proxy.py
 
 CMD ["python", "/app/broker.py"]

@@ -6,16 +6,23 @@ services:
       context: broker
     container_name: bbs_broker
 
+  pubsub_proxy:
+    build:
+      context: broker
+    container_name: bbs_pubsub_proxy
+    command: python /app/pubsub_proxy.py
+
   # ── Python servers ───────────────────────────────────────────────────────────
   server_py_1:
     build:
       context: python
     container_name: bbs_server_py_1
     command: python /app/server.py
-    depends_on: [broker]
+    depends_on: [broker, pubsub_proxy]
     environment:
       SERVER_ID: server_py_1
       BROKER_BACKEND_ADDR: tcp://broker:5556
+      PUB_ADDR: tcp://pubsub_proxy:5557
       DATA_DIR: /app/data
     volumes:
       - vol_py_1:/app/data
@@ -25,10 +32,11 @@ services:
       context: python
     container_name: bbs_server_py_2
     command: python /app/server.py
-    depends_on: [broker]
+    depends_on: [broker, pubsub_proxy]
     environment:
       SERVER_ID: server_py_2
       BROKER_BACKEND_ADDR: tcp://broker:5556
+      PUB_ADDR: tcp://pubsub_proxy:5557
       DATA_DIR: /app/data
     volumes:
       - vol_py_2:/app/data
@@ -39,24 +47,24 @@ services:
       context: python
     container_name: bbs_client_py_1
     command: python /app/client.py
-    depends_on: [broker, server_py_1, server_py_2]
+    depends_on: [broker, pubsub_proxy, server_py_1, server_py_2]
     environment:
       CLIENT_ID: client_py_1
       USERNAME: bot_python_1
       REQUEST_ADDR: tcp://broker:5555
-      CHANNEL_TO_CREATE: dev
+      SUB_ADDR: tcp://pubsub_proxy:5558
 
   client_py_2:
     build:
       context: python
     container_name: bbs_client_py_2
     command: python /app/client.py
-    depends_on: [broker, server_py_1, server_py_2]
+    depends_on: [broker, pubsub_proxy, server_py_1, server_py_2]
     environment:
       CLIENT_ID: client_py_2
       USERNAME: bot_python_2
       REQUEST_ADDR: tcp://broker:5555
-      CHANNEL_TO_CREATE: qa
+      SUB_ADDR: tcp://pubsub_proxy:5558
 
   # ── Go servers ───────────────────────────────────────────────────────────────
   server_go_1:
@@ -64,10 +72,11 @@ services:
       context: go
     container_name: bbs_server_go_1
     command: /app/server
-    depends_on: [broker]
+    depends_on: [broker, pubsub_proxy]
     environment:
       SERVER_ID: server_go_1
       BROKER_BACKEND_ADDR: tcp://broker:5556
+      PUB_ADDR: tcp://pubsub_proxy:5557
       DATA_DIR: /app/data
     volumes:
       - vol_go_1:/app/data
@@ -77,10 +86,11 @@ services:
       context: go
     container_name: bbs_server_go_2
     command: /app/server
-    depends_on: [broker]
+    depends_on: [broker, pubsub_proxy]
     environment:
       SERVER_ID: server_go_2
       BROKER_BACKEND_ADDR: tcp://broker:5556
+      PUB_ADDR: tcp://pubsub_proxy:5557
       DATA_DIR: /app/data
     volumes:
       - vol_go_2:/app/data
@@ -91,35 +101,36 @@ services:
       context: go
     container_name: bbs_client_go_1
     command: /app/client
-    depends_on: [broker, server_go_1, server_go_2]
+    depends_on: [broker, pubsub_proxy, server_go_1, server_go_2]
     environment:
       CLIENT_ID: client_go_1
       USERNAME: bot_go_1
       REQUEST_ADDR: tcp://broker:5555
-      CHANNEL_TO_CREATE: backend
+      SUB_ADDR: tcp://pubsub_proxy:5558
 
   client_go_2:
     build:
       context: go
     container_name: bbs_client_go_2
     command: /app/client
-    depends_on: [broker, server_go_1, server_go_2]
+    depends_on: [broker, pubsub_proxy, server_go_1, server_go_2]
     environment:
       CLIENT_ID: client_go_2
       USERNAME: bot_go_2
       REQUEST_ADDR: tcp://broker:5555
-      CHANNEL_TO_CREATE: frontend
+      SUB_ADDR: tcp://pubsub_proxy:5558
 
   # ── TypeScript servers ───────────────────────────────────────────────────────
   server_ts_1:
     build:
       context: typescript
     container_name: bbs_server_ts_1
-    command: npx ts-node /app/server.ts
-    depends_on: [broker]
+    command: npx tsx /app/server.ts
+    depends_on: [broker, pubsub_proxy]
     environment:
       SERVER_ID: server_ts_1
       BROKER_BACKEND_ADDR: tcp://broker:5556
+      PUB_ADDR: tcp://pubsub_proxy:5557
       DATA_DIR: /app/data
     volumes:
       - vol_ts_1:/app/data
@@ -128,11 +139,12 @@ services:
     build:
       context: typescript
     container_name: bbs_server_ts_2
-    command: npx ts-node /app/server.ts
-    depends_on: [broker]
+    command: npx tsx /app/server.ts
+    depends_on: [broker, pubsub_proxy]
     environment:
       SERVER_ID: server_ts_2
       BROKER_BACKEND_ADDR: tcp://broker:5556
+      PUB_ADDR: tcp://pubsub_proxy:5557
       DATA_DIR: /app/data
     volumes:
       - vol_ts_2:/app/data
@@ -142,25 +154,25 @@ services:
     build:
       context: typescript
     container_name: bbs_client_ts_1
-    command: npx ts-node /app/client.ts
-    depends_on: [broker, server_ts_1, server_ts_2]
+    command: npx tsx /app/client.ts
+    depends_on: [broker, pubsub_proxy, server_ts_1, server_ts_2]
     environment:
       CLIENT_ID: client_ts_1
       USERNAME: bot_typescript_1
       REQUEST_ADDR: tcp://broker:5555
-      CHANNEL_TO_CREATE: ops
+      SUB_ADDR: tcp://pubsub_proxy:5558
 
   client_ts_2:
     build:
       context: typescript
     container_name: bbs_client_ts_2
-    command: npx ts-node /app/client.ts
-    depends_on: [broker, server_ts_1, server_ts_2]
+    command: npx tsx /app/client.ts
+    depends_on: [broker, pubsub_proxy, server_ts_1, server_ts_2]
     environment:
       CLIENT_ID: client_ts_2
       USERNAME: bot_typescript_2
       REQUEST_ADDR: tcp://broker:5555
-      CHANNEL_TO_CREATE: sec
+      SUB_ADDR: tcp://pubsub_proxy:5558
 
 volumes:
   vol_py_1:

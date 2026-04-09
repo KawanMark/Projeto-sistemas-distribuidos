@@ -1,7 +1,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import { pack, unpack } from "msgpackr";
-import { Reply } from "zeromq";
+import { Publisher, Reply } from "zeromq";
 
 const USERNAME_RE = /^[a-zA-Z0-9_]{3,20}$/;
 const CHANNEL_RE = /^[a-z0-9_-]{2,30}$/;
@@ -17,11 +17,17 @@ function envOr(key: string, fallback: string): string {
 class Store {
   private channelsFile: string;
   private loginsFile: string;
+  private requestsFile: string;
+  private responsesFile: string;
+  private publicationsFile: string;
 
   constructor(dataDir: string) {
     fs.mkdirSync(dataDir, { recursive: true });
     this.channelsFile = path.join(dataDir, "channels.txt");
     this.loginsFile = path.join(dataDir, "logins.jsonl");
+    this.requestsFile = path.join(dataDir, "requests.jsonl");
+    this.responsesFile = path.join(dataDir, "responses.jsonl");
+    this.publicationsFile = path.join(dataDir, "publications.jsonl");
     if (!fs.existsSync(this.channelsFile)) {
       fs.writeFileSync(this.channelsFile, "geral\n", "utf8");
     }
@@ -46,6 +52,18 @@ class Store {
   appendLogin(username: string, timestamp: string): void {
     fs.appendFileSync(this.loginsFile, JSON.stringify({ username, timestamp }) + "\n", "utf8");
   }
+
+  appendRequest(request: Record<string, unknown>, receivedAt: string): void {
+    fs.appendFileSync(this.requestsFile, JSON.stringify({ received_at: receivedAt, request }) + "\n", "utf8");
+  }
+
+  appendResponse(response: Record<string, unknown>, sentAt: string): void {
+    fs.appendFileSync(this.responsesFile, JSON.stringify({ sent_at: sentAt, response }) + "\n", "utf8");
+  }
+
+  appendPublication(publication: Record<string, unknown>): void {
+    fs.appendFileSync(this.publicationsFile, JSON.stringify(publication) + "\n", "utf8");
+  }
 }
 
 function mkResponse(
@@ -55,7 +73,16 @@ function mkResponse(
   return { version: 1, type: "response", action, timestamp: nowISO(), server_id: serverID, status, ...extra };
 }
 
-function handle(req: Record<string, unknown>, store: Store, serverID: string): Record<string, unknown> {
+function toStringValue(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+async function handle(
+  req: Record<string, unknown>,
+  store: Store,
+  serverID: string,
+  pubSock: Publisher
+): Promise<Record<string, unknown>> {
   const action = req["action"] as string | undefined;
 
   if (action === "login") {
@@ -83,30 +110,74 @@ function handle(req: Record<string, unknown>, store: Store, serverID: string): R
     return mkResponse("create_channel", serverID, "ok");
   }
 
+  if (action === "publish_message") {
+    const channel = toStringValue(req["channel"]);
+    const message = toStringValue(req["message"]);
+
+    if (!CHANNEL_RE.test(channel)) {
+      return mkResponse("publish_message", serverID, "error", { error_code: "INVALID_CHANNEL_NAME", error_message: "channel must match ^[a-z0-9_-]{2,30}$" });
+    }
+
+    if (!message.trim()) {
+      return mkResponse("publish_message", serverID, "error", { error_code: "INVALID_MESSAGE", error_message: "message must not be empty" });
+    }
+
+    if (!store.listChannels().includes(channel)) {
+      const createResult = store.createChannel(channel);
+      if (!createResult.ok && createResult.errorCode !== "CHANNEL_ALREADY_EXISTS") {
+        return mkResponse("publish_message", serverID, "error", { error_code: "STORAGE_ERROR", error_message: "could not persist channel" });
+      }
+    }
+
+    const publication = {
+      version: 1,
+      type: "publication",
+      action: "publish_message",
+      timestamp: nowISO(),
+      server_id: serverID,
+      client_id: toStringValue(req["client_id"]),
+      channel,
+      message,
+      request_timestamp: toStringValue(req["timestamp"])
+    };
+
+    await pubSock.send([channel, pack(publication)]);
+    store.appendPublication(publication);
+    return mkResponse("publish_message", serverID, "ok");
+  }
+
   return mkResponse(String(action ?? "unknown"), serverID, "error", { error_code: "UNKNOWN_ACTION", error_message: "unsupported action" });
 }
 
 async function main() {
   const serverID = envOr("SERVER_ID", "server_ts_1");
   const backendAddr = envOr("BROKER_BACKEND_ADDR", "tcp://broker:5556");
+  const pubAddr = envOr("PUB_ADDR", "tcp://pubsub_proxy:5557");
   const dataDir = envOr("DATA_DIR", "/app/data");
 
   const store = new Store(dataDir);
-  const sock = new Reply();
-  await sock.connect(backendAddr);
-  console.log(`[SERVER:${serverID}] connected=${backendAddr}`);
+  const repSock = new Reply();
+  await repSock.connect(backendAddr);
 
-  for await (const [rawMsg] of sock) {
+  const pubSock = new Publisher();
+  await pubSock.connect(pubAddr);
+
+  console.log(`[SERVER:${serverID}] connected=${backendAddr}`);
+  console.log(`[SERVER:${serverID}] pub_connected=${pubAddr}`);
+
+  for await (const [rawMsg] of repSock) {
     let rep: Record<string, unknown>;
     try {
       const req = unpack(rawMsg) as Record<string, unknown>;
+      store.appendRequest(req, nowISO());
       console.log(`[SERVER:${serverID}] RECV`, req);
-      rep = handle(req, store, serverID);
+      rep = await handle(req, store, serverID, pubSock);
     } catch (err) {
       rep = mkResponse("unknown", serverID, "error", { error_code: "BAD_REQUEST", error_message: String(err) });
     }
+    store.appendResponse(rep, nowISO());
     console.log(`[SERVER:${serverID}] SEND`, rep);
-    await sock.send(pack(rep));
+    await repSock.send(pack(rep));
   }
 }
 

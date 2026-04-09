@@ -1,6 +1,6 @@
-# BBS — Bulletin Board System (Parte 1)
+# BBS — Bulletin Board System (Parte 2)
 
-Sistema distribuído de troca de mensagens desenvolvido para a disciplina de Sistemas Distribuídos.
+Sistema distribuido de troca de mensagens desenvolvido para a disciplina de Sistemas Distribuidos.
 
 ## Grupo
 
@@ -17,57 +17,110 @@ cd bbs
 docker compose up --build
 ```
 
-Os containers sobem automaticamente. Clientes são bots que executam e encerram; broker e servidores ficam em execução contínua.
+Os containers sobem automaticamente. Broker de Req/Rep, proxy Pub/Sub e servidores ficam em execucao continua; clientes sao bots e executam em loop infinito para facilitar os testes.
 
 ## Arquitetura
 
+### Req/Rep (controle)
+
 ```
-Clientes (REQ)  →  Broker (ROUTER:5555 / DEALER:5556)  →  Servidores (REP)
-```
-
-- 1 broker (Python/ZMQ proxy ROUTER↔DEALER)
-- 2 servidores × 3 linguagens = 6 servidores
-- 2 clientes × 3 linguagens = 6 clientes
-- Total: 13 containers
-
-## Escolhas técnicas
-
-### Serialização
-**MessagePack** — formato binário compacto, suportado em Python (`msgpack`), Go (`vmihailenco/msgpack`) e TypeScript (`msgpackr`). Toda mensagem trafegada na rede é serializada em MessagePack; o armazenamento em disco usa texto simples.
-
-### Formato de mensagem
-
-**Request** (cliente → servidor):
-```
-{ version, type:"request", action, timestamp, client_id, [username], [channel] }
+Clientes (REQ)  ->  Broker (ROUTER:5555 / DEALER:5556)  ->  Servidores (REP)
 ```
 
-**Response** (servidor → cliente):
+### Pub/Sub (publicacao)
+
+```
+Servidores (PUB)  ->  Proxy Pub/Sub (XSUB:5557 / XPUB:5558)  ->  Clientes (SUB)
+```
+
+- 1 broker Req/Rep (Python/ZMQ)
+- 1 proxy Pub/Sub (Python/ZMQ)
+- 2 servidores x 3 linguagens = 6 servidores
+- 2 clientes x 3 linguagens = 6 clientes
+- Total: 14 containers
+
+## Escolhas tecnicas
+
+### Serializacao
+
+**MessagePack** para trafego em rede entre todas as linguagens:
+- Python: `msgpack`
+- Go: `vmihailenco/msgpack/v5`
+- TypeScript: `msgpackr`
+
+### Formato de mensagens (Req/Rep)
+
+**Request** (cliente -> servidor):
+
+```
+{ version, type:"request", action, timestamp, client_id, [username], [channel], [message] }
+```
+
+**Response** (servidor -> cliente):
+
 ```
 { version, type:"response", action, timestamp, server_id, status:"ok"|"error", [channels], [error_code], [error_message] }
 ```
 
-O campo `version` permite evolução do protocolo nas próximas partes sem quebrar compatibilidade.
+### Formato de publicacao (Pub/Sub)
 
-### Persistência
-Cada servidor mantém seu próprio diretório `/app/data` (montado em volume Docker exclusivo):
-- `channels.txt` — um canal por linha; inicializado com `geral`
-- `logins.jsonl` — append-only, um JSON por linha com `username` e `timestamp`
+Canal e usado como topico do Pub/Sub.
 
-### Validações definidas pelo grupo
-- Username: `^[a-zA-Z0-9_]{3,20}$`
-- Canal: `^[a-z0-9_-]{2,30}$`
-- Login sem senha (protótipo)
-- Canal duplicado: retorna `error` com `error_code: CHANNEL_ALREADY_EXISTS`
+**Topico**: `channel`
 
-### Dependências
-| Linguagem  | ZMQ                    | MessagePack              |
-|------------|------------------------|--------------------------|
-| Python     | pyzmq                  | msgpack                  |
-| Go         | pebbe/zmq4             | vmihailenco/msgpack/v5   |
-| TypeScript | zeromq (v6 beta)       | msgpackr                 |
+**Payload** (servidor -> subscribers):
 
-### OOP por linguagem
-- **Python** — classe `Store` encapsula persistência
-- **Go** — struct `Store` com métodos, construtor `NewStore`
-- **TypeScript** — classe `Store` com métodos tipados
+```
+{
+  version,
+  type:"publication",
+  action:"publish_message",
+  timestamp,
+  server_id,
+  client_id,
+  channel,
+  message,
+  request_timestamp
+}
+```
+
+O `timestamp` no request e no payload permite rastrear envio e recebimento conforme o enunciado.
+
+## Persistencia em disco
+
+Cada servidor mantem armazenamento local no volume `/app/data`:
+
+- `channels.txt`: canais conhecidos (1 por linha)
+- `logins.jsonl`: eventos de login
+- `requests.jsonl`: requests recebidos via Req/Rep
+- `responses.jsonl`: responses enviadas via Req/Rep
+- `publications.jsonl`: mensagens publicadas nos canais
+
+Formato JSONL (append-only) para facilitar auditoria e recuperacao futura de todo historico.
+
+## Funcionamento padronizado dos bots (Parte 2)
+
+Ao conectar, cada bot:
+
+1. faz login;
+2. lista canais e, se houver menos de 5, tenta criar um novo canal aleatorio;
+3. se estiver inscrito em menos de 3 canais, realiza inscricoes aleatorias ate atingir 3 (ou esgotar opcoes);
+4. entra em loop infinito:
+   - escolhe um canal aleatorio da lista;
+   - envia 10 mensagens aleatorias (`publish_message`) com intervalo de 1 segundo.
+
+Quando recebe publicacoes assinadas, o cliente imprime:
+
+- canal;
+- mensagem;
+- `sent_at` (timestamp da publicacao);
+- `received_at` (timestamp local de recebimento).
+
+## Containers adicionados/atualizados
+
+- Novo container: `pubsub_proxy` usando a imagem de `broker/` e comando `python /app/pubsub_proxy.py`
+- Portas internas do proxy:
+  - `5557` para `XSUB`
+  - `5558` para `XPUB`
+- Servidores passam a usar `PUB_ADDR=tcp://pubsub_proxy:5557`
+- Clientes passam a usar `SUB_ADDR=tcp://pubsub_proxy:5558`
