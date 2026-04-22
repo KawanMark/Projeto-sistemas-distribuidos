@@ -12,17 +12,28 @@ services:
     container_name: bbs_pubsub_proxy
     command: python /app/pubsub_proxy.py
 
+  reference:
+    build:
+      context: broker
+    container_name: bbs_reference
+    command: python /app/reference_service.py
+    environment:
+      REFERENCE_BIND_ADDR: tcp://*:5560
+      HEARTBEAT_TTL_SECONDS: 30
+
   # ── Python servers ───────────────────────────────────────────────────────────
   server_py_1:
     build:
       context: python
     container_name: bbs_server_py_1
     command: python /app/server.py
-    depends_on: [broker, pubsub_proxy]
+    depends_on: [broker, pubsub_proxy, reference]
     environment:
       SERVER_ID: server_py_1
       BROKER_BACKEND_ADDR: tcp://broker:5556
       PUB_ADDR: tcp://pubsub_proxy:5557
+      REFERENCE_ADDR: tcp://reference:5560
+      HEARTBEAT_EVERY_MESSAGES: 10
       DATA_DIR: /app/data
     volumes:
       - vol_py_1:/app/data
@@ -32,11 +43,13 @@ services:
       context: python
     container_name: bbs_server_py_2
     command: python /app/server.py
-    depends_on: [broker, pubsub_proxy]
+    depends_on: [broker, pubsub_proxy, reference]
     environment:
       SERVER_ID: server_py_2
       BROKER_BACKEND_ADDR: tcp://broker:5556
       PUB_ADDR: tcp://pubsub_proxy:5557
+      REFERENCE_ADDR: tcp://reference:5560
+      HEARTBEAT_EVERY_MESSAGES: 10
       DATA_DIR: /app/data
     volumes:
       - vol_py_2:/app/data
@@ -72,11 +85,13 @@ services:
       context: go
     container_name: bbs_server_go_1
     command: /app/server
-    depends_on: [broker, pubsub_proxy]
+    depends_on: [broker, pubsub_proxy, reference]
     environment:
       SERVER_ID: server_go_1
       BROKER_BACKEND_ADDR: tcp://broker:5556
       PUB_ADDR: tcp://pubsub_proxy:5557
+      REFERENCE_ADDR: tcp://reference:5560
+      HEARTBEAT_EVERY_MESSAGES: 10
       DATA_DIR: /app/data
     volumes:
       - vol_go_1:/app/data
@@ -86,11 +101,13 @@ services:
       context: go
     container_name: bbs_server_go_2
     command: /app/server
-    depends_on: [broker, pubsub_proxy]
+    depends_on: [broker, pubsub_proxy, reference]
     environment:
       SERVER_ID: server_go_2
       BROKER_BACKEND_ADDR: tcp://broker:5556
       PUB_ADDR: tcp://pubsub_proxy:5557
+      REFERENCE_ADDR: tcp://reference:5560
+      HEARTBEAT_EVERY_MESSAGES: 10
       DATA_DIR: /app/data
     volumes:
       - vol_go_2:/app/data
@@ -126,11 +143,13 @@ services:
       context: typescript
     container_name: bbs_server_ts_1
     command: npx tsx /app/server.ts
-    depends_on: [broker, pubsub_proxy]
+    depends_on: [broker, pubsub_proxy, reference]
     environment:
       SERVER_ID: server_ts_1
       BROKER_BACKEND_ADDR: tcp://broker:5556
       PUB_ADDR: tcp://pubsub_proxy:5557
+      REFERENCE_ADDR: tcp://reference:5560
+      HEARTBEAT_EVERY_MESSAGES: 10
       DATA_DIR: /app/data
     volumes:
       - vol_ts_1:/app/data
@@ -140,11 +159,13 @@ services:
       context: typescript
     container_name: bbs_server_ts_2
     command: npx tsx /app/server.ts
-    depends_on: [broker, pubsub_proxy]
+    depends_on: [broker, pubsub_proxy, reference]
     environment:
       SERVER_ID: server_ts_2
       BROKER_BACKEND_ADDR: tcp://broker:5556
       PUB_ADDR: tcp://pubsub_proxy:5557
+      REFERENCE_ADDR: tcp://reference:5560
+      HEARTBEAT_EVERY_MESSAGES: 10
       DATA_DIR: /app/data
     volumes:
       - vol_ts_2:/app/data

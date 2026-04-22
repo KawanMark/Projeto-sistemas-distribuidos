@@ -13,8 +13,33 @@ function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function mkRequest(action: string, clientID: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
-  return { version: 1, type: "request", action, timestamp: nowISO(), client_id: clientID, ...extra };
+class LogicalClock {
+  private value = 0;
+
+  tick(): number {
+    this.value += 1;
+    return this.value;
+  }
+
+  observe(received: unknown): number {
+    const incoming = Number.parseInt(String(received), 10);
+    if (Number.isFinite(incoming) && incoming > this.value) {
+      this.value = incoming;
+    }
+    return this.value;
+  }
+}
+
+function mkRequest(action: string, clientID: string, clock: LogicalClock, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    version: 1,
+    type: "request",
+    action,
+    timestamp: nowISO(),
+    client_id: clientID,
+    logical_clock: clock.tick(),
+    ...extra
+  };
 }
 
 function randomChannel(clientID: string): string {
@@ -33,11 +58,12 @@ function randomMessage(): string {
   return `${samples[Math.floor(Math.random() * samples.length)]} #${Math.floor(Math.random() * 9000) + 1000}`;
 }
 
-async function sendRecv(sock: Request, req: Record<string, unknown>, clientID: string): Promise<Record<string, unknown>> {
+async function sendRecv(sock: Request, req: Record<string, unknown>, clientID: string, clock: LogicalClock): Promise<Record<string, unknown>> {
   console.log(`[CLIENT:${clientID}] SEND`, req);
   await sock.send(pack(req));
   const [rawRep] = await sock.receive();
   const rep = unpack(rawRep) as Record<string, unknown>;
+  clock.observe(rep["logical_clock"]);
   console.log(`[CLIENT:${clientID}] RECV`, rep);
   return rep;
 }
@@ -53,7 +79,7 @@ function channelsFromResponse(rep: Record<string, unknown>): string[] {
   return raw.map(String);
 }
 
-async function subscriberLoop(subSock: Subscriber, clientID: string, subscriptions: Set<string>) {
+async function subscriberLoop(subSock: Subscriber, clientID: string, subscriptions: Set<string>, clock: LogicalClock) {
   for await (const [topicRaw, payloadRaw] of subSock) {
     const topic = topicRaw.toString();
     if (!subscriptions.has(topic)) {
@@ -62,8 +88,9 @@ async function subscriberLoop(subSock: Subscriber, clientID: string, subscriptio
     const payload = unpack(payloadRaw) as Record<string, unknown>;
     const message = String(payload["message"] ?? "");
     const sentAt = String(payload["timestamp"] ?? "");
+    const localClock = clock.observe(payload["logical_clock"]);
     const receivedAt = nowISO();
-    console.log(`[CLIENT:${clientID}] PUB_RECV channel=${topic} message=${message} sent_at=${sentAt} received_at=${receivedAt}`);
+    console.log(`[CLIENT:${clientID}] PUB_RECV channel=${topic} message=${message} sent_at=${sentAt} received_at=${receivedAt} logical_clock=${String(payload["logical_clock"] ?? "")} local_clock=${localClock}`);
   }
 }
 
@@ -84,9 +111,11 @@ async function main() {
   console.log(`[CLIENT:${clientID}] connected_req=${reqAddr}`);
   console.log(`[CLIENT:${clientID}] connected_sub=${subAddr}`);
 
+  const logicalClock = new LogicalClock();
+
   let logged = false;
   for (let i = 1; i <= 5; i++) {
-    const rep = await sendRecv(reqSock, mkRequest("login", clientID, { username }), clientID);
+    const rep = await sendRecv(reqSock, mkRequest("login", clientID, logicalClock, { username }), clientID, logicalClock);
     if (rep["status"] === "ok") {
       logged = true;
       break;
@@ -101,21 +130,21 @@ async function main() {
   }
 
   const subscriptions = new Set<string>();
-  void subscriberLoop(subSock, clientID, subscriptions);
+  void subscriberLoop(subSock, clientID, subscriptions, logicalClock);
 
-  let repList = await sendRecv(reqSock, mkRequest("list_channels", clientID), clientID);
+  let repList = await sendRecv(reqSock, mkRequest("list_channels", clientID, logicalClock), clientID, logicalClock);
   let channels = channelsFromResponse(repList);
 
   if (channels.length < 5) {
     const createdChannel = randomChannel(clientID);
-    const repCreate = await sendRecv(reqSock, mkRequest("create_channel", clientID, { channel: createdChannel }), clientID);
+    const repCreate = await sendRecv(reqSock, mkRequest("create_channel", clientID, logicalClock, { channel: createdChannel }), clientID, logicalClock);
     if (repCreate["status"] === "ok") {
       channels.push(createdChannel);
     }
   }
 
   while (subscriptions.size < 3) {
-    repList = await sendRecv(reqSock, mkRequest("list_channels", clientID), clientID);
+    repList = await sendRecv(reqSock, mkRequest("list_channels", clientID, logicalClock), clientID, logicalClock);
     channels = channelsFromResponse(repList);
     if (channels.length === 0) {
       break;
@@ -132,7 +161,7 @@ async function main() {
   }
 
   while (true) {
-    repList = await sendRecv(reqSock, mkRequest("list_channels", clientID), clientID);
+    repList = await sendRecv(reqSock, mkRequest("list_channels", clientID, logicalClock), clientID, logicalClock);
     channels = channelsFromResponse(repList);
     if (channels.length === 0) {
       await sleep(1000);
@@ -142,7 +171,7 @@ async function main() {
     const channel = channels[Math.floor(Math.random() * channels.length)];
     for (let i = 0; i < 10; i++) {
       const message = randomMessage();
-      await sendRecv(reqSock, mkRequest("publish_message", clientID, { channel, message }), clientID);
+      await sendRecv(reqSock, mkRequest("publish_message", clientID, logicalClock, { channel, message }), clientID, logicalClock);
       await sleep(1000);
     }
   }

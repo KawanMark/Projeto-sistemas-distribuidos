@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	zmq4 "github.com/go-zeromq/zmq4"
@@ -19,15 +21,111 @@ import (
 var usernameRE = regexp.MustCompile(`^[a-zA-Z0-9_]{3,20}$`)
 var channelRE = regexp.MustCompile(`^[a-z0-9_-]{2,30}$`)
 
-func nowISO() string {
-	return time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
-}
-
 func envOr(key, fallback string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
 	}
 	return fallback
+}
+
+func parseISO(value string) (time.Time, bool) {
+	if value == "" {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, value)
+	if err == nil {
+		return t.UTC(), true
+	}
+	t, err = time.Parse(time.RFC3339, value)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t.UTC(), true
+}
+
+func parseInt64(v interface{}) (int64, bool) {
+	switch n := v.(type) {
+	case int:
+		return int64(n), true
+	case int8:
+		return int64(n), true
+	case int16:
+		return int64(n), true
+	case int32:
+		return int64(n), true
+	case int64:
+		return n, true
+	case uint:
+		return int64(n), true
+	case uint8:
+		return int64(n), true
+	case uint16:
+		return int64(n), true
+	case uint32:
+		return int64(n), true
+	case uint64:
+		if n > uint64(^uint64(0)>>1) {
+			return 0, false
+		}
+		return int64(n), true
+	case float32:
+		return int64(n), true
+	case float64:
+		return int64(n), true
+	case string:
+		parsed, err := strconv.ParseInt(n, 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		return parsed, true
+	default:
+		return 0, false
+	}
+}
+
+type LogicalClock struct {
+	mu    sync.Mutex
+	value int64
+}
+
+func (c *LogicalClock) Tick() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.value++
+	return c.value
+}
+
+func (c *LogicalClock) Observe(received interface{}) int64 {
+	incoming, ok := parseInt64(received)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ok && incoming > c.value {
+		c.value = incoming
+	}
+	return c.value
+}
+
+type PhysicalClock struct {
+	mu     sync.Mutex
+	offset time.Duration
+}
+
+func (c *PhysicalClock) NowISO() string {
+	c.mu.Lock()
+	offset := c.offset
+	c.mu.Unlock()
+	return time.Now().UTC().Add(offset).Format("2006-01-02T15:04:05.000Z")
+}
+
+func (c *PhysicalClock) Sync(referenceISO string) bool {
+	refTime, ok := parseISO(referenceISO)
+	if !ok {
+		return false
+	}
+	c.mu.Lock()
+	c.offset = refTime.Sub(time.Now().UTC())
+	c.mu.Unlock()
+	return true
 }
 
 type Store struct {
@@ -126,14 +224,74 @@ func (s *Store) AppendPublication(pub map[string]interface{}) {
 	appendJSONLine(s.publicationsFile, pub)
 }
 
-func mkResponse(action, serverID, status string, extra map[string]interface{}) map[string]interface{} {
+type ReferenceClient struct {
+	ctx           context.Context
+	address       string
+	serverID      string
+	logicalClock  *LogicalClock
+	physicalClock *PhysicalClock
+}
+
+func NewReferenceClient(ctx context.Context, address, serverID string, logicalClock *LogicalClock, physicalClock *PhysicalClock) *ReferenceClient {
+	return &ReferenceClient{
+		ctx:           ctx,
+		address:       address,
+		serverID:      serverID,
+		logicalClock:  logicalClock,
+		physicalClock: physicalClock,
+	}
+}
+
+func (c *ReferenceClient) Request(action string, extra map[string]interface{}) (map[string]interface{}, error) {
+	req := map[string]interface{}{
+		"version":       1,
+		"type":          "reference_request",
+		"action":        action,
+		"server_name":   c.serverID,
+		"timestamp":     c.physicalClock.NowISO(),
+		"logical_clock": c.logicalClock.Tick(),
+	}
+	for k, v := range extra {
+		req[k] = v
+	}
+
+	sock := zmq4.NewReq(c.ctx)
+	defer sock.Close()
+	if err := sock.Dial(c.address); err != nil {
+		return nil, err
+	}
+
+	fmt.Printf("[SERVER:%s] REF_SEND %v\n", c.serverID, req)
+	reqBytes, _ := msgpack.Marshal(req)
+	if err := sock.Send(zmq4.NewMsg(reqBytes)); err != nil {
+		return nil, err
+	}
+	repMsg, err := sock.Recv()
+	if err != nil {
+		return nil, err
+	}
+
+	var rep map[string]interface{}
+	if err := msgpack.Unmarshal(repMsg.Frames[0], &rep); err != nil {
+		return nil, err
+	}
+
+	c.logicalClock.Observe(rep["logical_clock"])
+	synced := c.physicalClock.Sync(toString(rep["reference_time"]))
+	fmt.Printf("[SERVER:%s] REF_RECV %v synced=%v\n", c.serverID, rep, synced)
+	return rep, nil
+}
+
+func mkResponse(action, serverID, status string, logicalClock *LogicalClock, physicalClock *PhysicalClock, serverRank int64, extra map[string]interface{}) map[string]interface{} {
 	rep := map[string]interface{}{
-		"version":   1,
-		"type":      "response",
-		"action":    action,
-		"timestamp": nowISO(),
-		"server_id": serverID,
-		"status":    status,
+		"version":       1,
+		"type":          "response",
+		"action":        action,
+		"timestamp":     physicalClock.NowISO(),
+		"server_id":     serverID,
+		"server_rank":   serverRank,
+		"status":        status,
+		"logical_clock": logicalClock.Tick(),
 	}
 	for k, v := range extra {
 		rep[k] = v
@@ -148,25 +306,25 @@ func toString(v interface{}) string {
 	return ""
 }
 
-func publishMessage(req map[string]interface{}, store *Store, serverID string, pubSock zmq4.Socket) map[string]interface{} {
+func publishMessage(req map[string]interface{}, store *Store, serverID string, serverRank int64, pubSock zmq4.Socket, logicalClock *LogicalClock, physicalClock *PhysicalClock) map[string]interface{} {
 	channel := toString(req["channel"])
 	message := toString(req["message"])
 
 	if !channelRE.MatchString(channel) {
-		return mkResponse("publish_message", serverID, "error", map[string]interface{}{
+		return mkResponse("publish_message", serverID, "error", logicalClock, physicalClock, serverRank, map[string]interface{}{
 			"error_code": "INVALID_CHANNEL_NAME", "error_message": "channel must match ^[a-z0-9_-]{2,30}$",
 		})
 	}
 
 	if strings.TrimSpace(message) == "" {
-		return mkResponse("publish_message", serverID, "error", map[string]interface{}{
+		return mkResponse("publish_message", serverID, "error", logicalClock, physicalClock, serverRank, map[string]interface{}{
 			"error_code": "INVALID_MESSAGE", "error_message": "message must not be empty",
 		})
 	}
 
 	channels, err := store.ListChannels()
 	if err != nil {
-		return mkResponse("publish_message", serverID, "error", map[string]interface{}{
+		return mkResponse("publish_message", serverID, "error", logicalClock, physicalClock, serverRank, map[string]interface{}{
 			"error_code": "STORAGE_ERROR", "error_message": err.Error(),
 		})
 	}
@@ -181,7 +339,7 @@ func publishMessage(req map[string]interface{}, store *Store, serverID string, p
 	if !exists {
 		_, err := store.CreateChannel(channel)
 		if err != nil {
-			return mkResponse("publish_message", serverID, "error", map[string]interface{}{
+			return mkResponse("publish_message", serverID, "error", logicalClock, physicalClock, serverRank, map[string]interface{}{
 				"error_code": "STORAGE_ERROR", "error_message": err.Error(),
 			})
 		}
@@ -191,83 +349,127 @@ func publishMessage(req map[string]interface{}, store *Store, serverID string, p
 		"version":           1,
 		"type":              "publication",
 		"action":            "publish_message",
-		"timestamp":         nowISO(),
+		"timestamp":         physicalClock.NowISO(),
 		"server_id":         serverID,
+		"server_rank":       serverRank,
 		"client_id":         toString(req["client_id"]),
 		"channel":           channel,
 		"message":           message,
 		"request_timestamp": toString(req["timestamp"]),
+		"logical_clock":     logicalClock.Tick(),
 	}
 
 	topic := []byte(channel)
 	payload, _ := msgpack.Marshal(publication)
 	if err := pubSock.Send(zmq4.NewMsgFrom(topic, payload)); err != nil {
-		return mkResponse("publish_message", serverID, "error", map[string]interface{}{
+		return mkResponse("publish_message", serverID, "error", logicalClock, physicalClock, serverRank, map[string]interface{}{
 			"error_code": "PUBSUB_ERROR", "error_message": err.Error(),
 		})
 	}
 	store.AppendPublication(publication)
 
-	return mkResponse("publish_message", serverID, "ok", nil)
+	return mkResponse("publish_message", serverID, "ok", logicalClock, physicalClock, serverRank, nil)
 }
 
-func handle(req map[string]interface{}, store *Store, serverID string, pubSock zmq4.Socket) map[string]interface{} {
+func handle(req map[string]interface{}, store *Store, serverID string, serverRank int64, pubSock zmq4.Socket, logicalClock *LogicalClock, physicalClock *PhysicalClock) map[string]interface{} {
 	action := toString(req["action"])
 	switch action {
 	case "login":
 		username := toString(req["username"])
 		if !usernameRE.MatchString(username) {
-			return mkResponse("login", serverID, "error", map[string]interface{}{
+			return mkResponse("login", serverID, "error", logicalClock, physicalClock, serverRank, map[string]interface{}{
 				"error_code": "INVALID_USERNAME", "error_message": "username must match ^[a-zA-Z0-9_]{3,20}$",
 			})
 		}
-		store.AppendLogin(username, nowISO())
-		return mkResponse("login", serverID, "ok", nil)
+		store.AppendLogin(username, physicalClock.NowISO())
+		return mkResponse("login", serverID, "ok", logicalClock, physicalClock, serverRank, nil)
 
 	case "list_channels":
 		channels, err := store.ListChannels()
 		if err != nil {
-			return mkResponse("list_channels", serverID, "error", map[string]interface{}{
+			return mkResponse("list_channels", serverID, "error", logicalClock, physicalClock, serverRank, map[string]interface{}{
 				"error_code": "STORAGE_ERROR", "error_message": err.Error(),
 			})
 		}
-		return mkResponse("list_channels", serverID, "ok", map[string]interface{}{"channels": channels})
+		return mkResponse("list_channels", serverID, "ok", logicalClock, physicalClock, serverRank, map[string]interface{}{"channels": channels})
 
 	case "create_channel":
 		channel := toString(req["channel"])
 		if !channelRE.MatchString(channel) {
-			return mkResponse("create_channel", serverID, "error", map[string]interface{}{
+			return mkResponse("create_channel", serverID, "error", logicalClock, physicalClock, serverRank, map[string]interface{}{
 				"error_code": "INVALID_CHANNEL_NAME", "error_message": "channel must match ^[a-z0-9_-]{2,30}$",
 			})
 		}
 		created, err := store.CreateChannel(channel)
 		if err != nil {
-			return mkResponse("create_channel", serverID, "error", map[string]interface{}{
+			return mkResponse("create_channel", serverID, "error", logicalClock, physicalClock, serverRank, map[string]interface{}{
 				"error_code": "STORAGE_ERROR", "error_message": err.Error(),
 			})
 		}
 		if !created {
-			return mkResponse("create_channel", serverID, "error", map[string]interface{}{
+			return mkResponse("create_channel", serverID, "error", logicalClock, physicalClock, serverRank, map[string]interface{}{
 				"error_code": "CHANNEL_ALREADY_EXISTS", "error_message": "channel already exists",
 			})
 		}
-		return mkResponse("create_channel", serverID, "ok", nil)
+		return mkResponse("create_channel", serverID, "ok", logicalClock, physicalClock, serverRank, nil)
 
 	case "publish_message":
-		return publishMessage(req, store, serverID, pubSock)
+		return publishMessage(req, store, serverID, serverRank, pubSock, logicalClock, physicalClock)
 
 	default:
-		return mkResponse(action, serverID, "error", map[string]interface{}{
+		return mkResponse(action, serverID, "error", logicalClock, physicalClock, serverRank, map[string]interface{}{
 			"error_code": "UNKNOWN_ACTION", "error_message": "unsupported action",
 		})
 	}
+}
+
+func tryGetRank(refClient *ReferenceClient, serverID string) int64 {
+	for attempt := 1; attempt <= 30; attempt++ {
+		rep, err := refClient.Request("get_rank", map[string]interface{}{"server_name": serverID})
+		if err == nil {
+			if status, _ := rep["status"].(string); status == "ok" {
+				if rank, ok := parseInt64(rep["rank"]); ok && rank > 0 {
+					fmt.Printf("[SERVER:%s] rank=%d\n", serverID, rank)
+					return rank
+				}
+			}
+		}
+		fmt.Printf("[SERVER:%s] get_rank retry=%d\n", serverID, attempt)
+		time.Sleep(1 * time.Second)
+	}
+	return 0
+}
+
+func sendHeartbeat(refClient *ReferenceClient, serverID string, currentRank int64) int64 {
+	rep, err := refClient.Request("heartbeat", map[string]interface{}{
+		"server_name": serverID,
+		"server_rank": currentRank,
+	})
+	if err != nil {
+		fmt.Printf("[SERVER:%s] heartbeat error=%v\n", serverID, err)
+		return currentRank
+	}
+	if status, _ := rep["status"].(string); status != "ok" {
+		fmt.Printf("[SERVER:%s] heartbeat failed rep=%v\n", serverID, rep)
+		return currentRank
+	}
+	if rank, ok := parseInt64(rep["rank"]); ok && rank > 0 {
+		fmt.Printf("[SERVER:%s] heartbeat ok rank=%d\n", serverID, rank)
+		return rank
+	}
+	return currentRank
 }
 
 func main() {
 	serverID := envOr("SERVER_ID", "server_go_1")
 	backendAddr := envOr("BROKER_BACKEND_ADDR", "tcp://broker:5556")
 	pubAddr := envOr("PUB_ADDR", "tcp://pubsub_proxy:5557")
+	referenceAddr := envOr("REFERENCE_ADDR", "tcp://reference:5560")
 	dataDir := envOr("DATA_DIR", "/app/data")
+	heartbeatEvery := int64(10)
+	if parsed, err := strconv.ParseInt(envOr("HEARTBEAT_EVERY_MESSAGES", "10"), 10, 64); err == nil && parsed > 0 {
+		heartbeatEvery = parsed
+	}
 
 	store, err := NewStore(dataDir)
 	if err != nil {
@@ -275,7 +477,11 @@ func main() {
 		os.Exit(1)
 	}
 
-	reqRepSock := zmq4.NewRep(context.Background())
+	logicalClock := &LogicalClock{}
+	physicalClock := &PhysicalClock{}
+
+	ctx := context.Background()
+	reqRepSock := zmq4.NewRep(ctx)
 	defer reqRepSock.Close()
 
 	if err := reqRepSock.Dial(backendAddr); err != nil {
@@ -283,15 +489,32 @@ func main() {
 		os.Exit(1)
 	}
 
-	pubSock := zmq4.NewPub(context.Background())
+	pubSock := zmq4.NewPub(ctx)
 	defer pubSock.Close()
 	if err := pubSock.Dial(pubAddr); err != nil {
 		fmt.Fprintf(os.Stderr, "pub dial error: %v\n", err)
 		os.Exit(1)
 	}
 
+	refClient := NewReferenceClient(ctx, referenceAddr, serverID, logicalClock, physicalClock)
+
 	fmt.Printf("[SERVER:%s] connected=%s\n", serverID, backendAddr)
 	fmt.Printf("[SERVER:%s] pub_connected=%s\n", serverID, pubAddr)
+	fmt.Printf("[SERVER:%s] ref_connected=%s\n", serverID, referenceAddr)
+
+	serverRank := tryGetRank(refClient, serverID)
+	if serverRank <= 0 {
+		fmt.Fprintf(os.Stderr, "[SERVER:%s] failed to get rank\n", serverID)
+		os.Exit(1)
+	}
+
+	if rep, err := refClient.Request("list_servers", nil); err == nil {
+		if status, _ := rep["status"].(string); status == "ok" {
+			fmt.Printf("[SERVER:%s] available_servers=%v\n", serverID, rep["servers"])
+		}
+	}
+
+	receivedMessages := int64(0)
 
 	for {
 		msg, err := reqRepSock.Recv()
@@ -299,21 +522,28 @@ func main() {
 			fmt.Fprintf(os.Stderr, "[SERVER:%s] recv error: %v\n", serverID, err)
 			continue
 		}
+		receivedMessages++
+
 		raw := msg.Frames[0]
 
 		var req map[string]interface{}
 		var rep map[string]interface{}
 		if err := msgpack.Unmarshal(raw, &req); err != nil {
-			rep = mkResponse("unknown", serverID, "error", map[string]interface{}{
+			rep = mkResponse("unknown", serverID, "error", logicalClock, physicalClock, serverRank, map[string]interface{}{
 				"error_code": "BAD_REQUEST", "error_message": err.Error(),
 			})
 		} else {
-			store.AppendRequest(req, nowISO())
+			logicalClock.Observe(req["logical_clock"])
+			store.AppendRequest(req, physicalClock.NowISO())
 			fmt.Printf("[SERVER:%s] RECV %v\n", serverID, req)
-			rep = handle(req, store, serverID, pubSock)
+			rep = handle(req, store, serverID, serverRank, pubSock, logicalClock, physicalClock)
 		}
 
-		store.AppendResponse(rep, nowISO())
+		if receivedMessages%heartbeatEvery == 0 {
+			serverRank = sendHeartbeat(refClient, serverID, serverRank)
+		}
+
+		store.AppendResponse(rep, physicalClock.NowISO())
 		fmt.Printf("[SERVER:%s] SEND %v\n", serverID, rep)
 		repBytes, _ := msgpack.Marshal(rep)
 		if err := reqRepSock.Send(zmq4.NewMsg(repBytes)); err != nil {

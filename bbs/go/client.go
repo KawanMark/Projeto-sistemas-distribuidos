@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"strconv"
 	"sync"
 	"time"
 
@@ -23,13 +24,76 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
-func mkRequest(action, clientID string, extra map[string]interface{}) map[string]interface{} {
+type LogicalClock struct {
+	mu    sync.Mutex
+	value int64
+}
+
+func (c *LogicalClock) Tick() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.value++
+	return c.value
+}
+
+func parseInt64(v interface{}) (int64, bool) {
+	switch n := v.(type) {
+	case int:
+		return int64(n), true
+	case int8:
+		return int64(n), true
+	case int16:
+		return int64(n), true
+	case int32:
+		return int64(n), true
+	case int64:
+		return n, true
+	case uint:
+		return int64(n), true
+	case uint8:
+		return int64(n), true
+	case uint16:
+		return int64(n), true
+	case uint32:
+		return int64(n), true
+	case uint64:
+		if n > uint64(^uint64(0)>>1) {
+			return 0, false
+		}
+		return int64(n), true
+	case float32:
+		return int64(n), true
+	case float64:
+		return int64(n), true
+	case string:
+		parsed, err := strconv.ParseInt(n, 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		return parsed, true
+	default:
+		return 0, false
+	}
+}
+
+func (c *LogicalClock) Observe(received interface{}) int64 {
+	incoming, ok := parseInt64(received)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ok && incoming > c.value {
+		c.value = incoming
+	}
+	return c.value
+}
+
+func mkRequest(action, clientID string, clock *LogicalClock, extra map[string]interface{}) map[string]interface{} {
 	req := map[string]interface{}{
-		"version":   1,
-		"type":      "request",
-		"action":    action,
-		"timestamp": nowISO(),
-		"client_id": clientID,
+		"version":       1,
+		"type":          "request",
+		"action":        action,
+		"timestamp":     nowISO(),
+		"client_id":     clientID,
+		"logical_clock": clock.Tick(),
 	}
 	for k, v := range extra {
 		req[k] = v
@@ -37,7 +101,7 @@ func mkRequest(action, clientID string, extra map[string]interface{}) map[string
 	return req
 }
 
-func sendRecv(sock zmq4.Socket, req map[string]interface{}, clientID string) (map[string]interface{}, error) {
+func sendRecv(sock zmq4.Socket, req map[string]interface{}, clientID string, clock *LogicalClock) (map[string]interface{}, error) {
 	fmt.Printf("[CLIENT:%s] SEND %v\n", clientID, req)
 	b, err := msgpack.Marshal(req)
 	if err != nil {
@@ -54,6 +118,7 @@ func sendRecv(sock zmq4.Socket, req map[string]interface{}, clientID string) (ma
 	if err := msgpack.Unmarshal(msg.Frames[0], &rep); err != nil {
 		return nil, err
 	}
+	clock.Observe(rep["logical_clock"])
 	fmt.Printf("[CLIENT:%s] RECV %v\n", clientID, rep)
 	return rep, nil
 }
@@ -101,7 +166,7 @@ func randomMessage() string {
 	return fmt.Sprintf("%s #%d", samples[rand.Intn(len(samples))], rand.Intn(9000)+1000)
 }
 
-func subscriberLoop(subSock zmq4.Socket, clientID string, mu *sync.Mutex, subscriptions *[]string) {
+func subscriberLoop(subSock zmq4.Socket, clientID string, mu *sync.Mutex, subscriptions *[]string, clock *LogicalClock) {
 	for {
 		msg, err := subSock.Recv()
 		if err != nil {
@@ -129,8 +194,9 @@ func subscriberLoop(subSock zmq4.Socket, clientID string, mu *sync.Mutex, subscr
 
 		sentAt, _ := payload["timestamp"].(string)
 		message, _ := payload["message"].(string)
+		localClock := clock.Observe(payload["logical_clock"])
 		receivedAt := nowISO()
-		fmt.Printf("[CLIENT:%s] PUB_RECV channel=%s message=%s sent_at=%s received_at=%s\n", clientID, topic, message, sentAt, receivedAt)
+		fmt.Printf("[CLIENT:%s] PUB_RECV channel=%s message=%s sent_at=%s received_at=%s logical_clock=%v local_clock=%d\n", clientID, topic, message, sentAt, receivedAt, payload["logical_clock"], localClock)
 	}
 }
 
@@ -161,9 +227,11 @@ func main() {
 	fmt.Printf("[CLIENT:%s] connected_req=%s\n", clientID, reqAddr)
 	fmt.Printf("[CLIENT:%s] connected_sub=%s\n", clientID, subAddr)
 
+	logicalClock := &LogicalClock{}
+
 	logged := false
 	for i := 1; i <= 5; i++ {
-		rep, err := sendRecv(reqSock, mkRequest("login", clientID, map[string]interface{}{"username": username}), clientID)
+		rep, err := sendRecv(reqSock, mkRequest("login", clientID, logicalClock, map[string]interface{}{"username": username}), clientID, logicalClock)
 		if err == nil {
 			if status, _ := rep["status"].(string); status == "ok" {
 				logged = true
@@ -180,9 +248,9 @@ func main() {
 
 	mu := &sync.Mutex{}
 	subscriptions := make([]string, 0)
-	go subscriberLoop(subSock, clientID, mu, &subscriptions)
+	go subscriberLoop(subSock, clientID, mu, &subscriptions, logicalClock)
 
-	repList, err := sendRecv(reqSock, mkRequest("list_channels", clientID, nil), clientID)
+	repList, err := sendRecv(reqSock, mkRequest("list_channels", clientID, logicalClock, nil), clientID, logicalClock)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[CLIENT:%s] list_channels error: %v\n", clientID, err)
 		return
@@ -191,7 +259,7 @@ func main() {
 
 	if len(channels) < 5 {
 		createdChannel := randomChannel(clientID)
-		repCreate, err := sendRecv(reqSock, mkRequest("create_channel", clientID, map[string]interface{}{"channel": createdChannel}), clientID)
+		repCreate, err := sendRecv(reqSock, mkRequest("create_channel", clientID, logicalClock, map[string]interface{}{"channel": createdChannel}), clientID, logicalClock)
 		if err == nil {
 			if status, _ := repCreate["status"].(string); status == "ok" {
 				channels = append(channels, createdChannel)
@@ -207,7 +275,7 @@ func main() {
 			break
 		}
 
-		repList, err = sendRecv(reqSock, mkRequest("list_channels", clientID, nil), clientID)
+		repList, err = sendRecv(reqSock, mkRequest("list_channels", clientID, logicalClock, nil), clientID, logicalClock)
 		if err == nil {
 			channels = channelsFromResponse(repList)
 		}
@@ -243,7 +311,7 @@ func main() {
 	}
 
 	for {
-		repList, err = sendRecv(reqSock, mkRequest("list_channels", clientID, nil), clientID)
+		repList, err = sendRecv(reqSock, mkRequest("list_channels", clientID, logicalClock, nil), clientID, logicalClock)
 		if err == nil {
 			channels = channelsFromResponse(repList)
 		}
@@ -255,10 +323,10 @@ func main() {
 		channel := channels[rand.Intn(len(channels))]
 		for i := 0; i < 10; i++ {
 			message := randomMessage()
-			_, _ = sendRecv(reqSock, mkRequest("publish_message", clientID, map[string]interface{}{
+			_, _ = sendRecv(reqSock, mkRequest("publish_message", clientID, logicalClock, map[string]interface{}{
 				"channel": channel,
 				"message": message,
-			}), clientID)
+			}), clientID, logicalClock)
 			time.Sleep(1 * time.Second)
 		}
 	}
