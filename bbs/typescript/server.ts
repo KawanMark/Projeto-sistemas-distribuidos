@@ -1,7 +1,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import { pack, unpack } from "msgpackr";
-import { Publisher, Reply, Request } from "zeromq";
+import { Publisher, Reply, Request, Subscriber } from "zeromq";
 
 const USERNAME_RE = /^[a-zA-Z0-9_]{3,20}$/;
 const CHANNEL_RE = /^[a-z0-9_-]{2,30}$/;
@@ -23,6 +23,10 @@ function envOr(key: string, fallback: string): string {
 
 function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function jsonStringifySafe(value: unknown): string {
+  return JSON.stringify(value, (_key, val) => (typeof val === "bigint" ? val.toString() : val));
 }
 
 class LogicalClock {
@@ -56,6 +60,13 @@ class PhysicalClock {
     }
     this.offsetMillis = parsed.getTime() - Date.now();
     return true;
+  }
+
+  setOffsetSeconds(offsetSeconds: number): void {
+    if (!Number.isFinite(offsetSeconds)) {
+      return;
+    }
+    this.offsetMillis = Math.round(offsetSeconds * 1000);
   }
 }
 
@@ -93,19 +104,19 @@ class Store {
   }
 
   appendLogin(username: string, timestamp: string): void {
-    fs.appendFileSync(this.loginsFile, JSON.stringify({ username, timestamp }) + "\n", "utf8");
+    fs.appendFileSync(this.loginsFile, jsonStringifySafe({ username, timestamp }) + "\n", "utf8");
   }
 
   appendRequest(request: Record<string, unknown>, receivedAt: string): void {
-    fs.appendFileSync(this.requestsFile, JSON.stringify({ received_at: receivedAt, request }) + "\n", "utf8");
+    fs.appendFileSync(this.requestsFile, jsonStringifySafe({ received_at: receivedAt, request }) + "\n", "utf8");
   }
 
   appendResponse(response: Record<string, unknown>, sentAt: string): void {
-    fs.appendFileSync(this.responsesFile, JSON.stringify({ sent_at: sentAt, response }) + "\n", "utf8");
+    fs.appendFileSync(this.responsesFile, jsonStringifySafe({ sent_at: sentAt, response }) + "\n", "utf8");
   }
 
   appendPublication(publication: Record<string, unknown>): void {
-    fs.appendFileSync(this.publicationsFile, JSON.stringify(publication) + "\n", "utf8");
+    fs.appendFileSync(this.publicationsFile, jsonStringifySafe(publication) + "\n", "utf8");
   }
 }
 
@@ -117,7 +128,7 @@ class ReferenceClient {
     private readonly physicalClock: PhysicalClock
   ) {}
 
-  async request(action: string, extra: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+  async request(action: string, extra: Record<string, unknown> = {}, syncClock = true): Promise<Record<string, unknown>> {
     const req = {
       version: 1,
       type: "reference_request",
@@ -138,9 +149,213 @@ class ReferenceClient {
       const [rawRep] = await sock.receive();
       const rep = unpack(rawRep) as Record<string, unknown>;
       this.logicalClock.observe(rep["logical_clock"]);
-      const synced = this.physicalClock.sync(rep["reference_time"]);
+      const synced = syncClock ? this.physicalClock.sync(rep["reference_time"]) : false;
       console.log(`[SERVER:${this.serverID}] REF_RECV`, rep, `synced=${synced}`);
       return rep;
+    } finally {
+      sock.close();
+    }
+  }
+}
+
+class ServerDirectory {
+  private servers: Array<{ name: string; rank: number }> = [];
+  private byName: Map<string, number> = new Map();
+
+  update(list: unknown): void {
+    const parsed: Array<{ name: string; rank: number }> = [];
+    if (Array.isArray(list)) {
+      for (const item of list) {
+        if (!item || typeof item !== "object") {
+          continue;
+        }
+        const entry = item as Record<string, unknown>;
+        const name = String(entry.name ?? "").trim();
+        const rank = Number.parseInt(String(entry.rank ?? "0"), 10);
+        if (name && Number.isFinite(rank) && rank > 0) {
+          parsed.push({ name, rank });
+        }
+      }
+    }
+    parsed.sort((a, b) => a.rank - b.rank);
+    this.servers = parsed;
+    this.byName = new Map(parsed.map(entry => [entry.name, entry.rank]));
+  }
+
+  names(): string[] {
+    return this.servers.map(entry => entry.name);
+  }
+
+  rankOf(name: string): number {
+    return this.byName.get(name) ?? 0;
+  }
+}
+
+class CoordinatorState {
+  private coordinator = "";
+
+  get(): string {
+    return this.coordinator;
+  }
+
+  set(name: string): void {
+    this.coordinator = name;
+  }
+}
+
+class ElectionClient {
+  constructor(
+    private readonly address: string,
+    private readonly logicalClock: LogicalClock,
+    private readonly physicalClock: PhysicalClock
+  ) {}
+
+  async sendElection(serverID: string): Promise<Record<string, unknown> | null> {
+    const req = {
+      version: 1,
+      type: "election_request",
+      action: "election",
+      server_id: serverID,
+      timestamp: this.physicalClock.nowISO(),
+      logical_clock: this.logicalClock.tick()
+    };
+
+    const sock = new Request();
+    sock.receiveTimeout = 2000;
+    try {
+      await sock.connect(this.address);
+      console.log(`[SERVER:${serverID}] ELECTION_SEND`, req);
+      await sock.send(pack(req));
+      const [rawRep] = await sock.receive();
+      const rep = unpack(rawRep) as Record<string, unknown>;
+      this.logicalClock.observe(rep["logical_clock"]);
+      console.log(`[SERVER:${serverID}] ELECTION_RECV`, rep);
+      return rep;
+    } catch (err) {
+      console.log(`[SERVER:${serverID}] ELECTION_ERROR`, String(err));
+      return null;
+    } finally {
+      sock.close();
+    }
+  }
+}
+
+class CoordinatorServer {
+  private sock: Reply | null = null;
+  private onElection?: () => void;
+
+  constructor(
+    private readonly bindAddr: string,
+    private readonly serverID: string,
+    private readonly logicalClock: LogicalClock,
+    private readonly physicalClock: PhysicalClock,
+    onElection?: () => void
+  ) {
+    this.onElection = onElection;
+  }
+
+  async start(): Promise<void> {
+    if (this.sock) {
+      return;
+    }
+    this.sock = new Reply();
+    await this.sock.bind(this.bindAddr);
+    console.log(`[SERVER:${this.serverID}] coord_bind=${this.bindAddr}`);
+    for await (const [rawMsg] of this.sock) {
+      let rep: Record<string, unknown>;
+      try {
+        const req = unpack(rawMsg) as Record<string, unknown>;
+        this.logicalClock.observe(req["logical_clock"]);
+        const action = String(req["action"] ?? "");
+        console.log(`[SERVER:${this.serverID}] COORD_RECV`, req);
+        if (action === "clock_sync") {
+          rep = {
+            version: 1,
+            type: "coord_response",
+            action: "clock_sync",
+            status: "ok",
+            timestamp: this.physicalClock.nowISO(),
+            coordinator: this.serverID,
+            reference_time: this.physicalClock.nowISO(),
+            logical_clock: this.logicalClock.tick()
+          };
+        } else if (action === "election") {
+          if (this.onElection) {
+            queueMicrotask(this.onElection);
+          }
+          rep = {
+            version: 1,
+            type: "election_response",
+            action: "election",
+            status: "ok",
+            timestamp: this.physicalClock.nowISO(),
+            coordinator: this.serverID,
+            logical_clock: this.logicalClock.tick()
+          };
+        } else {
+          rep = {
+            version: 1,
+            type: "coord_response",
+            action,
+            status: "error",
+            timestamp: this.physicalClock.nowISO(),
+            coordinator: this.serverID,
+            logical_clock: this.logicalClock.tick(),
+            error_code: "UNKNOWN_ACTION",
+            error_message: "unsupported action"
+          };
+        }
+      } catch (err) {
+        rep = {
+          version: 1,
+          type: "coord_response",
+          action: "unknown",
+          status: "error",
+          timestamp: this.physicalClock.nowISO(),
+          coordinator: this.serverID,
+          logical_clock: this.logicalClock.tick(),
+          error_code: "BAD_REQUEST",
+          error_message: String(err)
+        };
+      }
+      console.log(`[SERVER:${this.serverID}] COORD_SEND`, rep);
+      await this.sock.send(pack(rep));
+    }
+  }
+}
+
+class CoordinatorClient {
+  constructor(
+    private readonly address: string,
+    private readonly serverID: string,
+    private readonly logicalClock: LogicalClock,
+    private readonly physicalClock: PhysicalClock
+  ) {}
+
+  async requestClock(): Promise<boolean> {
+    const req = {
+      version: 1,
+      type: "coord_request",
+      action: "clock_sync",
+      server_id: this.serverID,
+      timestamp: this.physicalClock.nowISO(),
+      logical_clock: this.logicalClock.tick()
+    };
+    const sock = new Request();
+    sock.receiveTimeout = 2500;
+    try {
+      await sock.connect(this.address);
+      console.log(`[SERVER:${this.serverID}] COORD_SEND`, req);
+      await sock.send(pack(req));
+      const [rawRep] = await sock.receive();
+      const rep = unpack(rawRep) as Record<string, unknown>;
+      this.logicalClock.observe(rep["logical_clock"]);
+      const synced = this.physicalClock.sync(rep["reference_time"]);
+      console.log(`[SERVER:${this.serverID}] COORD_RECV`, rep, `synced=${synced}`);
+      return synced;
+    } catch (err) {
+      console.log(`[SERVER:${this.serverID}] COORD_ERROR`, String(err));
+      return false;
     } finally {
       sock.close();
     }
@@ -288,7 +503,7 @@ async function handle(
 async function tryGetRank(referenceClient: ReferenceClient, serverID: string): Promise<number> {
   for (let attempt = 1; attempt <= 30; attempt++) {
     try {
-      const rep = await referenceClient.request("get_rank", { server_name: serverID });
+      const rep = await referenceClient.request("get_rank", { server_name: serverID }, false);
       if (rep["status"] === "ok") {
         const rank = Number.parseInt(String(rep["rank"] ?? "0"), 10);
         if (Number.isFinite(rank) && rank > 0) {
@@ -310,7 +525,7 @@ async function sendHeartbeat(referenceClient: ReferenceClient, serverID: string,
     const rep = await referenceClient.request("heartbeat", {
       server_name: serverID,
       server_rank: currentRank
-    });
+    }, false);
 
     if (rep["status"] !== "ok") {
       console.log(`[SERVER:${serverID}] heartbeat failed`, rep);
@@ -333,9 +548,12 @@ async function main() {
   const serverID = envOr("SERVER_ID", "server_ts_1");
   const backendAddr = envOr("BROKER_BACKEND_ADDR", "tcp://broker:5556");
   const pubAddr = envOr("PUB_ADDR", "tcp://pubsub_proxy:5557");
+  const subAddr = envOr("SUB_ADDR", "tcp://pubsub_proxy:5558");
   const referenceAddr = envOr("REFERENCE_ADDR", "tcp://reference:5560");
   const dataDir = envOr("DATA_DIR", "/app/data");
   const heartbeatEvery = Number.parseInt(envOr("HEARTBEAT_EVERY_MESSAGES", "10"), 10) || 10;
+  const clockSyncEvery = 15;
+  const coordinatorBasePort = 7000;
 
   const logicalClock = new LogicalClock();
   const physicalClock = new PhysicalClock();
@@ -347,10 +565,17 @@ async function main() {
   const pubSock = new Publisher();
   await pubSock.connect(pubAddr);
 
+  const subSock = new Subscriber();
+  await subSock.connect(subAddr);
+  subSock.subscribe("servers");
+
   const referenceClient = new ReferenceClient(referenceAddr, serverID, logicalClock, physicalClock);
+  const directory = new ServerDirectory();
+  const coordinatorState = new CoordinatorState();
 
   console.log(`[SERVER:${serverID}] connected=${backendAddr}`);
   console.log(`[SERVER:${serverID}] pub_connected=${pubAddr}`);
+  console.log(`[SERVER:${serverID}] sub_connected=${subAddr}`);
   console.log(`[SERVER:${serverID}] ref_connected=${referenceAddr}`);
 
   let serverRank = await tryGetRank(referenceClient, serverID);
@@ -359,13 +584,94 @@ async function main() {
   }
 
   try {
-    const rep = await referenceClient.request("list_servers");
+    const rep = await referenceClient.request("list_servers", {}, false);
     if (rep["status"] === "ok") {
+      directory.update(rep["servers"]);
       console.log(`[SERVER:${serverID}] available_servers=`, rep["servers"]);
     }
   } catch {
     // optional on startup
   }
+
+  void (async () => {
+    for await (const [, payloadRaw] of subSock) {
+      try {
+        const payload = unpack(payloadRaw) as Record<string, unknown>;
+        logicalClock.observe(payload["logical_clock"]);
+        const coordinator = String(payload["coordinator"] ?? "").trim();
+        if (coordinator) {
+          coordinatorState.set(coordinator);
+          console.log(`[SERVER:${serverID}] COORD_SUB`, coordinator);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  })();
+
+  const runElection = async (): Promise<boolean> => {
+    try {
+      const rep = await referenceClient.request("list_servers", {}, false);
+      if (rep["status"] === "ok") {
+        directory.update(rep["servers"]);
+      }
+    } catch {
+      // ignore
+    }
+
+    const ownRank = directory.rankOf(serverID) || serverRank;
+    const higher = directory.names().filter(name => directory.rankOf(name) > ownRank);
+    let okReceived = false;
+    for (const target of higher) {
+      const rank = directory.rankOf(target);
+      if (!rank) {
+        continue;
+      }
+      const addr = `tcp://${target}:${coordinatorBasePort + rank}`;
+      const rep = await new ElectionClient(addr, logicalClock, physicalClock).sendElection(serverID);
+      if (rep && rep["status"] === "ok") {
+        okReceived = true;
+      }
+    }
+
+    if (!okReceived) {
+      coordinatorState.set(serverID);
+      const payload = pack({
+        coordinator: serverID,
+        timestamp: physicalClock.nowISO(),
+        logical_clock: logicalClock.tick()
+      });
+      await pubSock.send(["servers", payload]);
+      return true;
+    }
+
+    const names = directory.names();
+    const best = names.sort((a, b) => directory.rankOf(b) - directory.rankOf(a))[0];
+    coordinatorState.set(best ?? "");
+    return false;
+  };
+
+  let electionInProgress = false;
+  const triggerElection = async (): Promise<void> => {
+    if (electionInProgress) {
+      return;
+    }
+    electionInProgress = true;
+    try {
+      await runElection();
+    } finally {
+      electionInProgress = false;
+    }
+  };
+
+  const coordRank = serverRank;
+  const coordAddr = `tcp://*:${coordinatorBasePort + coordRank}`;
+  const coordServer = new CoordinatorServer(coordAddr, serverID, logicalClock, physicalClock, () => {
+    void triggerElection();
+  });
+  void coordServer.start();
+
+  await triggerElection();
 
   let receivedMessages = 0;
 
@@ -388,6 +694,29 @@ async function main() {
 
     if (receivedMessages % heartbeatEvery === 0) {
       serverRank = await sendHeartbeat(referenceClient, serverID, serverRank);
+    }
+
+    if (receivedMessages % clockSyncEvery === 0) {
+      try {
+        const rep = await referenceClient.request("list_servers", {}, false);
+        if (rep["status"] === "ok") {
+          directory.update(rep["servers"]);
+        }
+      } catch {
+        // ignore
+      }
+
+      let coordinator = coordinatorState.get();
+      if (!coordinator) {
+        coordinator = serverID;
+      }
+      const coordRank = directory.rankOf(coordinator) || serverRank;
+      const coordAddr = `tcp://${coordinator}:${coordinatorBasePort + coordRank}`;
+      const coordClient = new CoordinatorClient(coordAddr, serverID, logicalClock, physicalClock);
+      const synced = await coordClient.requestClock();
+      if (!synced) {
+        await triggerElection();
+      }
     }
 
     store.appendResponse(rep, physicalClock.nowISO());

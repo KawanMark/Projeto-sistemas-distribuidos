@@ -80,16 +80,17 @@ class Registry:
         return sorted(items, key=lambda item: item["rank"])
 
 
-def mk_response(action, status, logical_clock, **kwargs):
+def mk_response(action, status, logical_clock, include_reference_time=True, **kwargs):
     response = {
         "version": 1,
         "type": "reference_response",
         "action": action,
         "status": status,
         "timestamp": now_iso(),
-        "reference_time": now_iso(),
         "logical_clock": logical_clock.tick(),
     }
+    if include_reference_time:
+        response["reference_time"] = now_iso()
     response.update(kwargs)
     return response
 
@@ -151,7 +152,14 @@ def main():
                     except (TypeError, ValueError):
                         rank_value = None
                     rank = registry.heartbeat(server_name, rank_value)
-                    rep = mk_response("heartbeat", "ok", logical_clock, result="OK", rank=rank)
+                    rep = mk_response(
+                        "heartbeat",
+                        "ok",
+                        logical_clock,
+                        include_reference_time=False,
+                        result="OK",
+                        rank=rank,
+                    )
 
             else:
                 rep = mk_response(
