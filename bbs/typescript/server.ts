@@ -76,6 +76,7 @@ class Store {
   private requestsFile: string;
   private responsesFile: string;
   private publicationsFile: string;
+  private publicationIDs = new Set<string>();
 
   constructor(dataDir: string) {
     fs.mkdirSync(dataDir, { recursive: true });
@@ -86,6 +87,28 @@ class Store {
     this.publicationsFile = path.join(dataDir, "publications.jsonl");
     if (!fs.existsSync(this.channelsFile)) {
       fs.writeFileSync(this.channelsFile, "geral\n", "utf8");
+    }
+    this.loadPublicationIDs();
+  }
+
+  private loadPublicationIDs(): void {
+    if (!fs.existsSync(this.publicationsFile)) {
+      return;
+    }
+    const lines = fs.readFileSync(this.publicationsFile, "utf8").split("\n");
+    for (const line of lines) {
+      if (!line.trim()) {
+        continue;
+      }
+      try {
+        const publication = JSON.parse(line) as Record<string, unknown>;
+        const messageID = String(publication["message_id"] ?? "").trim();
+        if (messageID) {
+          this.publicationIDs.add(messageID);
+        }
+      } catch {
+        // Ignore malformed historical lines.
+      }
     }
   }
 
@@ -103,6 +126,12 @@ class Store {
     return { ok: true };
   }
 
+  ensureChannel(channel: string): void {
+    if (CHANNEL_RE.test(channel) && !this.listChannels().includes(channel)) {
+      fs.appendFileSync(this.channelsFile, `${channel}\n`, "utf8");
+    }
+  }
+
   appendLogin(username: string, timestamp: string): void {
     fs.appendFileSync(this.loginsFile, jsonStringifySafe({ username, timestamp }) + "\n", "utf8");
   }
@@ -115,8 +144,16 @@ class Store {
     fs.appendFileSync(this.responsesFile, jsonStringifySafe({ sent_at: sentAt, response }) + "\n", "utf8");
   }
 
-  appendPublication(publication: Record<string, unknown>): void {
+  appendPublication(publication: Record<string, unknown>): boolean {
+    const messageID = String(publication["message_id"] ?? "").trim();
+    if (messageID && this.publicationIDs.has(messageID)) {
+      return false;
+    }
     fs.appendFileSync(this.publicationsFile, jsonStringifySafe(publication) + "\n", "utf8");
+    if (messageID) {
+      this.publicationIDs.add(messageID);
+    }
+    return true;
   }
 }
 
@@ -428,6 +465,7 @@ async function publishMessage(
     version: 1,
     type: "publication",
     action: "publish_message",
+    message_id: `${serverID}:${logicalClock.tick()}`,
     timestamp: physicalClock.nowISO(),
     server_id: serverID,
     server_rank: serverRank,
@@ -567,7 +605,7 @@ async function main() {
 
   const subSock = new Subscriber();
   await subSock.connect(subAddr);
-  subSock.subscribe("servers");
+  subSock.subscribe("");
 
   const referenceClient = new ReferenceClient(referenceAddr, serverID, logicalClock, physicalClock);
   const directory = new ServerDirectory();
@@ -594,14 +632,24 @@ async function main() {
   }
 
   void (async () => {
-    for await (const [, payloadRaw] of subSock) {
+    for await (const [topicRaw, payloadRaw] of subSock) {
       try {
+        const topic = topicRaw.toString();
         const payload = unpack(payloadRaw) as Record<string, unknown>;
         logicalClock.observe(payload["logical_clock"]);
-        const coordinator = String(payload["coordinator"] ?? "").trim();
-        if (coordinator) {
-          coordinatorState.set(coordinator);
-          console.log(`[SERVER:${serverID}] COORD_SUB`, coordinator);
+        if (topic === "servers") {
+          const coordinator = String(payload["coordinator"] ?? "").trim();
+          if (coordinator) {
+            coordinatorState.set(coordinator);
+            console.log(`[SERVER:${serverID}] COORD_SUB`, coordinator);
+          }
+          continue;
+        }
+        if (payload["action"] === "publish_message") {
+          store.ensureChannel(String(payload["channel"] ?? ""));
+          if (store.appendPublication(payload)) {
+            console.log(`[SERVER:${serverID}] REPL_RECV topic=${topic}`, payload);
+          }
         }
       } catch {
         // ignore

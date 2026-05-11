@@ -83,9 +83,25 @@ class Store:
         self.requests_file = self.data_dir / "requests.jsonl"
         self.responses_file = self.data_dir / "responses.jsonl"
         self.publications_file = self.data_dir / "publications.jsonl"
+        self._lock = threading.Lock()
+        self._publication_ids = set()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         if not self.channels_file.exists():
             self.channels_file.write_text("geral\n", encoding="utf-8")
+        self._load_publication_ids()
+
+    def _load_publication_ids(self):
+        if not self.publications_file.exists():
+            return
+        with self.publications_file.open("r", encoding="utf-8") as f:
+            for line in f:
+                try:
+                    publication = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                message_id = publication.get("message_id")
+                if message_id:
+                    self._publication_ids.add(str(message_id))
 
     def list_channels(self):
         lines = self.channels_file.read_text(encoding="utf-8").splitlines()
@@ -98,6 +114,11 @@ class Store:
         with self.channels_file.open("a", encoding="utf-8") as f:
             f.write(channel + "\n")
         return True, None
+
+    def ensure_channel(self, channel):
+        if CHANNEL_RE.match(channel) and channel not in self.list_channels():
+            with self.channels_file.open("a", encoding="utf-8") as f:
+                f.write(channel + "\n")
 
     def append_login(self, username, timestamp):
         with self.logins_file.open("a", encoding="utf-8") as f:
@@ -112,8 +133,15 @@ class Store:
             f.write(json.dumps({"sent_at": sent_at, "response": response}) + "\n")
 
     def append_publication(self, publication):
-        with self.publications_file.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(publication) + "\n")
+        message_id = str(publication.get("message_id", "")).strip()
+        with self._lock:
+            if message_id and message_id in self._publication_ids:
+                return False
+            with self.publications_file.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(publication) + "\n")
+            if message_id:
+                self._publication_ids.add(message_id)
+        return True
 
 
 class ReferenceClient:
@@ -325,6 +353,7 @@ def handle(req, store, server_id, server_rank, pub_sock, logical_clock, physical
             "version": 1,
             "type": "publication",
             "action": "publish_message",
+            "message_id": f"{server_id}:{logical_clock.tick()}",
             "timestamp": physical_clock.now_iso(),
             "server_id": server_id,
             "server_rank": server_rank,
@@ -557,6 +586,34 @@ def listen_coordinator_updates(sub_sock, coordinator_state, server_id, logical_c
             print(f"[SERVER:{server_id}] COORD_SUB_BAD error={exc}", flush=True)
 
 
+def listen_replication_updates(sub_sock, coordinator_state, store, server_id, logical_clock):
+    while True:
+        try:
+            topic_raw, payload_raw = sub_sock.recv_multipart()
+        except Exception as exc:
+            print(f"[SERVER:{server_id}] SUB_ERROR error={exc}", flush=True)
+            time.sleep(0.5)
+            continue
+        try:
+            topic = topic_raw.decode("utf-8")
+            payload = msgpack.unpackb(payload_raw, raw=False)
+            logical_clock.observe(payload.get("logical_clock"))
+            if topic == "servers":
+                coordinator = str(payload.get("coordinator", "")).strip()
+                if coordinator:
+                    coordinator_state.set(coordinator)
+                    print(f"[SERVER:{server_id}] COORD_SUB {coordinator}", flush=True)
+                continue
+            if payload.get("action") == "publish_message":
+                channel = str(payload.get("channel", ""))
+                store.ensure_channel(channel)
+                replicated = store.append_publication(payload)
+                if replicated:
+                    print(f"[SERVER:{server_id}] REPL_RECV topic={topic} publication={payload}", flush=True)
+        except Exception as exc:
+            print(f"[SERVER:{server_id}] SUB_BAD error={exc}", flush=True)
+
+
 def main():
     server_id = os.getenv("SERVER_ID", "server_py_1")
     backend_addr = os.getenv("BROKER_BACKEND_ADDR", "tcp://broker:5556")
@@ -587,7 +644,7 @@ def main():
     coordinator_state = CoordinatorState()
     sub_sock = ctx.socket(zmq.SUB)
     sub_sock.connect(sub_addr)
-    sub_sock.setsockopt_string(zmq.SUBSCRIBE, "servers")
+    sub_sock.setsockopt_string(zmq.SUBSCRIBE, "")
 
     print(f"[SERVER:{server_id}] connected={backend_addr}", flush=True)
     print(f"[SERVER:{server_id}] pub_connected={pub_addr}", flush=True)
@@ -682,8 +739,8 @@ def main():
     coord_thread.start()
 
     sub_thread = threading.Thread(
-        target=listen_coordinator_updates,
-        args=(sub_sock, coordinator_state, server_id, logical_clock),
+        target=listen_replication_updates,
+        args=(sub_sock, coordinator_state, store, server_id, logical_clock),
         daemon=True,
     )
     sub_thread.start()

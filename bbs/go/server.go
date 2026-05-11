@@ -140,6 +140,8 @@ type Store struct {
 	requestsFile     string
 	responsesFile    string
 	publicationsFile string
+	mu               sync.Mutex
+	publicationIDs   map[string]struct{}
 }
 
 func NewStore(dataDir string) (*Store, error) {
@@ -152,13 +154,33 @@ func NewStore(dataDir string) (*Store, error) {
 		requestsFile:     filepath.Join(dataDir, "requests.jsonl"),
 		responsesFile:    filepath.Join(dataDir, "responses.jsonl"),
 		publicationsFile: filepath.Join(dataDir, "publications.jsonl"),
+		publicationIDs:   map[string]struct{}{},
 	}
 	if _, err := os.Stat(s.channelsFile); os.IsNotExist(err) {
 		if err := os.WriteFile(s.channelsFile, []byte("geral\n"), 0644); err != nil {
 			return nil, err
 		}
 	}
+	s.loadPublicationIDs()
 	return s, nil
+}
+
+func (s *Store) loadPublicationIDs() {
+	f, err := os.Open(s.publicationsFile)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		var publication map[string]interface{}
+		if err := json.Unmarshal(sc.Bytes(), &publication); err != nil {
+			continue
+		}
+		if id := toString(publication["message_id"]); id != "" {
+			s.publicationIDs[id] = struct{}{}
+		}
+	}
 }
 
 func (s *Store) ListChannels() ([]string, error) {
@@ -201,6 +223,27 @@ func (s *Store) CreateChannel(channel string) (bool, error) {
 	return err == nil, err
 }
 
+func (s *Store) EnsureChannel(channel string) {
+	if !channelRE.MatchString(channel) {
+		return
+	}
+	channels, err := s.ListChannels()
+	if err != nil {
+		return
+	}
+	for _, c := range channels {
+		if c == channel {
+			return
+		}
+	}
+	f, err := os.OpenFile(s.channelsFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = fmt.Fprintln(f, channel)
+}
+
 func appendJSONLine(path string, data interface{}) {
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
@@ -226,8 +269,20 @@ func (s *Store) AppendResponse(rep map[string]interface{}, sentAt string) {
 	appendJSONLine(s.responsesFile, map[string]interface{}{"sent_at": sentAt, "response": rep})
 }
 
-func (s *Store) AppendPublication(pub map[string]interface{}) {
+func (s *Store) AppendPublication(pub map[string]interface{}) bool {
+	id := toString(pub["message_id"])
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if id != "" {
+		if _, exists := s.publicationIDs[id]; exists {
+			return false
+		}
+	}
 	appendJSONLine(s.publicationsFile, pub)
+	if id != "" {
+		s.publicationIDs[id] = struct{}{}
+	}
+	return true
 }
 
 type ReferenceClient struct {
@@ -583,6 +638,7 @@ func publishMessage(req map[string]interface{}, store *Store, serverID string, s
 		"version":           1,
 		"type":              "publication",
 		"action":            "publish_message",
+		"message_id":        fmt.Sprintf("%s:%d", serverID, logicalClock.Tick()),
 		"timestamp":         physicalClock.NowISO(),
 		"server_id":         serverID,
 		"server_rank":       serverRank,
@@ -739,7 +795,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "sub dial error: %v\n", err)
 		os.Exit(1)
 	}
-	if err := subSock.SetOption(zmq4.OptionSubscribe, "servers"); err != nil {
+	if err := subSock.SetOption(zmq4.OptionSubscribe, ""); err != nil {
 		fmt.Fprintf(os.Stderr, "sub subscribe error: %v\n", err)
 	}
 
@@ -782,10 +838,20 @@ func main() {
 				continue
 			}
 			logicalClock.Observe(payload["logical_clock"])
-			name := toString(payload["coordinator"])
-			if name != "" {
-				coordinatorState.Set(name)
-				fmt.Printf("[SERVER:%s] COORD_SUB %s\n", serverID, name)
+			topic := string(msg.Frames[0])
+			if topic == "servers" {
+				name := toString(payload["coordinator"])
+				if name != "" {
+					coordinatorState.Set(name)
+					fmt.Printf("[SERVER:%s] COORD_SUB %s\n", serverID, name)
+				}
+				continue
+			}
+			if toString(payload["action"]) == "publish_message" {
+				store.EnsureChannel(toString(payload["channel"]))
+				if store.AppendPublication(payload) {
+					fmt.Printf("[SERVER:%s] REPL_RECV topic=%s publication=%v\n", serverID, topic, payload)
+				}
 			}
 		}
 	}()

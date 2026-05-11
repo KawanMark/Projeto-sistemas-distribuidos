@@ -1,4 +1,4 @@
-# BBS - Bulletin Board System (Parte 3)
+# BBS - Bulletin Board System (Parte 5)
 
 Sistema distribuido de troca de mensagens desenvolvido para a disciplina de Sistemas Distribuidos.
 
@@ -112,6 +112,7 @@ Canal e usado como topico Pub/Sub.
   version,
   type:"publication",
   action:"publish_message",
+  message_id,
   timestamp,
   server_id,
   server_rank,
@@ -194,6 +195,50 @@ Cada servidor mantem armazenamento local no volume `/app/data`:
 - `publications.jsonl`: mensagens publicadas nos canais
 
 Formato JSONL (append-only) para auditoria e recuperacao futura de historico.
+
+## Parte 5 - Consistencia e replicacao
+
+### Metodo escolhido
+
+O metodo escolhido foi **replica ativa com propagacao de operacoes por push**, usando **consistencia eventual**. Esta escolha segue a aula de Consistencia e Replicacao, em que a distribuicao de conteudo pode ser feita por replica ativa, propagando a operacao de atualizacao entre replicas, e a consistencia eventual aceita que as replicas fiquem sincronizadas apos a propagacao das escritas.
+
+No projeto, o servidor que recebe uma mensagem de cliente atua como origem da operacao: valida a requisicao, grava a publicacao em disco e publica a mesma publicacao no topico do canal. Todos os servidores tambem assinam o barramento Pub/Sub e, ao receberem uma publicacao de mensagem, gravam a mesma entrada no proprio `publications.jsonl`.
+
+Este metodo resolve o problema do round-robin do broker porque a mensagem deixa de ficar apenas no servidor que recebeu a requisicao. Depois da difusao, todos os servidores passam a possuir copia da publicacao, entao a parada de um servidor nao remove a unica copia daquela parte do historico.
+
+### Relacao com a aula
+
+- **Replica ativa:** as replicas recebem a operacao `publish_message` e aplicam a mesma atualizacao no armazenamento local.
+- **Atualizacao por push:** a propagacao e iniciada pelo servidor que recebeu a escrita, sem esperar que os outros servidores pecam atualizacoes.
+- **Consistencia eventual:** durante um pequeno intervalo, um servidor pode ainda nao ter recebido uma publicacao; depois da propagacao pelo Pub/Sub, todos convergem para o mesmo conjunto de publicacoes.
+- **Sem sincronizacao global:** nao foi usado bloqueio global nem coordenador para ordenar todas as escritas, porque a aula mostra que garantir ordem forte pode ser custoso e o enunciado exige que todos tenham copia dos dados.
+
+### Implementacao
+
+- Cada publicacao possui `message_id` no formato `<server_id>:<logical_clock>` para identificar unicamente a operacao.
+- Cada servidor mantem em memoria os `message_id` ja persistidos e tambem carrega esses IDs do arquivo `publications.jsonl` ao iniciar.
+- Quando uma publicacao chega pelo Pub/Sub, o servidor cria o canal localmente se necessario e grava a publicacao apenas se o `message_id` ainda nao existir.
+- A deduplicacao evita gravar duas vezes a propria mensagem, ja que o servidor que publicou tambem pode receber a difusao pelo Pub/Sub.
+- O topico `servers` da Parte 4 continua sendo usado para anunciar coordenador; as demais mensagens recebidas pelo Subscriber sao tratadas como publicacoes de canais.
+
+### Ajuste em relacao ao metodo teorico
+
+No modelo teorico de replica ativa, todas as replicas executam a mesma operacao. Neste projeto, para manter compatibilidade com o broker em round-robin e com os clientes existentes, apenas o servidor que recebeu a requisicao responde ao cliente. As demais replicas executam a parte persistente da operacao ao receberem a publicacao pelo Pub/Sub. Assim, a replicacao fica eventual e idempotente: se uma publicacao for recebida mais de uma vez, o `message_id` impede duplicidade no historico.
+
+Como o Pub/Sub simples nao confirma recebimento para o publisher, a implementacao assume execucao normal dos containers conectados ao proxy. Isso e coerente com a proposta do projeto, pois o objetivo da Parte 5 e evitar que o round-robin deixe cada servidor com apenas uma parte do historico durante a execucao do sistema.
+
+### Como verificar
+
+1. Execute `docker compose up --build` na pasta `bbs`.
+2. Aguarde os bots publicarem mensagens em canais.
+3. Observe nos logs dos servidores as entradas `REPL_RECV`, indicando que uma publicacao recebida por um servidor foi gravada por outro.
+4. Compare os arquivos `publications.jsonl` nos volumes dos servidores; as mesmas publicacoes devem aparecer em todos, identificadas pelo mesmo `message_id`.
+
+### Conformidade com a Parte 5
+
+- Codigo dos servidores Python, Go e TypeScript atualizado com replica de publicacoes.
+- `README.md` atualizado com o metodo escolhido, a relacao com a aula e a explicacao da implementacao.
+- Broker, proxy e clientes mantidos sem mudanca funcional.
 
 ## Observacoes de conformidade com o enunciado da Parte 3
 
