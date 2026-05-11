@@ -228,14 +228,23 @@ class CoordinatorState:
     def __init__(self, coordinator_name=""):
         self._lock = threading.Lock()
         self._coordinator = coordinator_name
+        self._rank = 0
 
     def get(self):
         with self._lock:
             return self._coordinator
 
-    def set(self, coordinator_name):
+    def get_rank(self):
+        with self._lock:
+            return self._rank
+
+    def set(self, coordinator_name, coordinator_rank=0):
         with self._lock:
             self._coordinator = coordinator_name
+            if coordinator_rank:
+                self._rank = coordinator_rank
+            elif not coordinator_name:
+                self._rank = 0
 
 
 def mk_response(action, server_id, status, logical_clock, physical_clock, server_rank, **kwargs):
@@ -586,7 +595,7 @@ def listen_coordinator_updates(sub_sock, coordinator_state, server_id, logical_c
             print(f"[SERVER:{server_id}] COORD_SUB_BAD error={exc}", flush=True)
 
 
-def listen_replication_updates(sub_sock, coordinator_state, store, server_id, logical_clock):
+def listen_replication_updates(sub_sock, coordinator_state, directory, store, server_id, logical_clock):
     while True:
         try:
             topic_raw, payload_raw = sub_sock.recv_multipart()
@@ -601,7 +610,16 @@ def listen_replication_updates(sub_sock, coordinator_state, store, server_id, lo
             if topic == "servers":
                 coordinator = str(payload.get("coordinator", "")).strip()
                 if coordinator:
-                    coordinator_state.set(coordinator)
+                    current = coordinator_state.get()
+                    current_rank = coordinator_state.get_rank() or directory.rank_of(current) or 0
+                    try:
+                        coordinator_rank = int(payload.get("coordinator_rank") or 0)
+                    except (TypeError, ValueError):
+                        coordinator_rank = 0
+                    coordinator_rank = coordinator_rank or directory.rank_of(coordinator) or 0
+                    if current and current_rank and coordinator_rank and coordinator_rank < current_rank:
+                        continue
+                    coordinator_state.set(coordinator, coordinator_rank)
                     print(f"[SERVER:{server_id}] COORD_SUB {coordinator}", flush=True)
                 continue
             if payload.get("action") == "publish_message":
@@ -680,6 +698,7 @@ def main():
         return best_name or server_id
 
     def run_election():
+        previous_coordinator = coordinator_state.get()
         list_rep = reference_client.request("list_servers", sync_clock=False)
         if list_rep and list_rep.get("status") == "ok":
             directory.update(list_rep.get("servers"))
@@ -696,15 +715,25 @@ def main():
             if rep and rep.get("status") == "ok":
                 ok_received = True
         if ok_received:
-            coordinator_state.set(pick_best_coordinator())
+            known_coordinator = coordinator_state.get()
+            if known_coordinator and known_coordinator != previous_coordinator:
+                coordinator_state.set(known_coordinator, coordinator_state.get_rank() or directory.rank_of(known_coordinator) or 0)
+            else:
+                best = pick_best_coordinator()
+                coordinator_state.set(best, directory.rank_of(best) or 0)
             return False
-        coordinator_state.set(server_id)
+        known_coordinator = coordinator_state.get()
+        known_rank = directory.rank_of(known_coordinator) or 0
+        if known_coordinator and known_coordinator != previous_coordinator and known_rank > own_rank:
+            return False
+        coordinator_state.set(server_id, own_rank)
         return True
 
     def publish_coordinator(name):
         payload = msgpack.packb(
             {
                 "coordinator": name,
+                "coordinator_rank": directory.rank_of(name) or server_rank,
                 "timestamp": physical_clock.now_iso(),
                 "logical_clock": logical_clock.tick(),
             },
@@ -725,6 +754,15 @@ def main():
         finally:
             election_lock.release()
 
+    def heartbeat_loop():
+        nonlocal server_rank
+        while True:
+            time.sleep(10)
+            server_rank = maybe_send_heartbeat(reference_client, server_id, server_rank)
+            list_rep = reference_client.request("list_servers", sync_clock=False)
+            if list_rep and list_rep.get("status") == "ok":
+                directory.update(list_rep.get("servers"))
+
     coordinator_rank = directory.rank_of(server_id) or server_rank
     coordinator_addr = f"tcp://*:{coordinator_base_port + coordinator_rank}"
     coord_server = CoordinatorServer(
@@ -740,10 +778,13 @@ def main():
 
     sub_thread = threading.Thread(
         target=listen_replication_updates,
-        args=(sub_sock, coordinator_state, store, server_id, logical_clock),
+        args=(sub_sock, coordinator_state, directory, store, server_id, logical_clock),
         daemon=True,
     )
     sub_thread.start()
+
+    hb_thread = threading.Thread(target=heartbeat_loop, daemon=True)
+    hb_thread.start()
 
     trigger_election()
 
@@ -781,10 +822,12 @@ def main():
                         ctx, coord_addr, server_id, logical_clock, physical_clock
                     ).request_clock()
                     if not rep or not synced:
+                        coordinator_state.set("")
                         trigger_election()
                     else:
-                        coordinator_state.set(coordinator)
+                        coordinator_state.set(coordinator, coord_rank)
                 else:
+                    coordinator_state.set("")
                     trigger_election()
             else:
                 trigger_election()

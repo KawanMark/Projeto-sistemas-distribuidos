@@ -404,6 +404,7 @@ func (d *ServerDirectory) RankOf(name string) int64 {
 type CoordinatorState struct {
 	mu          sync.Mutex
 	coordinator string
+	rank        int64
 }
 
 func (s *CoordinatorState) Get() string {
@@ -412,9 +413,20 @@ func (s *CoordinatorState) Get() string {
 	return s.coordinator
 }
 
-func (s *CoordinatorState) Set(name string) {
+func (s *CoordinatorState) GetRank() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rank
+}
+
+func (s *CoordinatorState) Set(name string, rank ...int64) {
 	s.mu.Lock()
 	s.coordinator = name
+	if len(rank) > 0 && rank[0] > 0 {
+		s.rank = rank[0]
+	} else if name == "" {
+		s.rank = 0
+	}
 	s.mu.Unlock()
 }
 
@@ -842,7 +854,19 @@ func main() {
 			if topic == "servers" {
 				name := toString(payload["coordinator"])
 				if name != "" {
-					coordinatorState.Set(name)
+					current := coordinatorState.Get()
+					currentRank := coordinatorState.GetRank()
+					if currentRank == 0 {
+						currentRank = directory.RankOf(current)
+					}
+					newRank, _ := parseInt64(payload["coordinator_rank"])
+					if newRank == 0 {
+						newRank = directory.RankOf(name)
+					}
+					if current != "" && currentRank != 0 && newRank != 0 && newRank < currentRank {
+						continue
+					}
+					coordinatorState.Set(name, newRank)
 					fmt.Printf("[SERVER:%s] COORD_SUB %s\n", serverID, name)
 				}
 				continue
@@ -860,6 +884,7 @@ func main() {
 	coordAddr := fmt.Sprintf("tcp://*:%d", coordBasePort+coordRank)
 	coordServer := &CoordinatorServer{ctx: ctx, bindAddr: coordAddr, serverID: serverID, logicalClock: logicalClock, physical: physicalClock}
 	runElection := func() bool {
+		previousCoordinator := coordinatorState.Get()
 		if rep, err := refClient.Request("list_servers", nil, false); err == nil {
 			if status, _ := rep["status"].(string); status == "ok" {
 				directory.Update(rep["servers"])
@@ -889,14 +914,29 @@ func main() {
 			}
 		}
 		if !okReceived {
-			coordinatorState.Set(serverID)
+			knownCoordinator := coordinatorState.Get()
+			knownRank := directory.RankOf(knownCoordinator)
+			if knownCoordinator != "" && knownCoordinator != previousCoordinator && knownRank > ownRank {
+				return false
+			}
+			coordinatorState.Set(serverID, ownRank)
 			payload, _ := msgpack.Marshal(map[string]interface{}{
-				"coordinator":  serverID,
-				"timestamp":    physicalClock.NowISO(),
-				"logical_clock": logicalClock.Tick(),
+				"coordinator":      serverID,
+				"coordinator_rank": ownRank,
+				"timestamp":        physicalClock.NowISO(),
+				"logical_clock":    logicalClock.Tick(),
 			})
 			_ = pubSock.Send(zmq4.NewMsgFrom([]byte("servers"), payload))
 			return true
+		}
+		knownCoordinator := coordinatorState.Get()
+		if knownCoordinator != "" && knownCoordinator != previousCoordinator {
+			knownRank := coordinatorState.GetRank()
+			if knownRank == 0 {
+				knownRank = directory.RankOf(knownCoordinator)
+			}
+			coordinatorState.Set(knownCoordinator, knownRank)
+			return false
 		}
 		bestName := ""
 		bestRank := int64(-1)
@@ -907,7 +947,7 @@ func main() {
 				bestName = name
 			}
 		}
-		coordinatorState.Set(bestName)
+		coordinatorState.Set(bestName, bestRank)
 		return false
 	}
 
@@ -925,6 +965,19 @@ func main() {
 	go func() {
 		if err := coordServer.Serve(); err != nil {
 			fmt.Fprintf(os.Stderr, "coord server error: %v\n", err)
+		}
+	}()
+
+	go func() {
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			serverRank = sendHeartbeat(refClient, serverID, serverRank)
+			if rep, err := refClient.Request("list_servers", nil, false); err == nil {
+				if status, _ := rep["status"].(string); status == "ok" {
+					directory.Update(rep["servers"])
+				}
+			}
 		}
 	}()
 
@@ -976,6 +1029,7 @@ func main() {
 			coordAddr := fmt.Sprintf("tcp://%s:%d", currentCoord, coordBasePort+rank)
 			coordClient := &CoordinatorClient{ctx: ctx, address: coordAddr, serverID: serverID, logicalClock: logicalClock, physical: physicalClock}
 			if ok, err := coordClient.RequestClock(); err != nil || !ok {
+				coordinatorState.Set("")
 				triggerElection()
 			}
 		}

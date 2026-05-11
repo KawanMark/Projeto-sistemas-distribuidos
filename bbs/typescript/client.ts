@@ -77,6 +77,7 @@ function channelsFromResponse(rep: Record<string, unknown>): string[] {
     return [];
   }
   return raw.map(String);
+
 }
 
 async function subscriberLoop(subSock: Subscriber, clientID: string, subscriptions: Set<string>, clock: LogicalClock) {

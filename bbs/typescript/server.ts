@@ -230,13 +230,23 @@ class ServerDirectory {
 
 class CoordinatorState {
   private coordinator = "";
+  private rank = 0;
 
   get(): string {
     return this.coordinator;
   }
 
-  set(name: string): void {
+  getRank(): number {
+    return this.rank;
+  }
+
+  set(name: string, rank = 0): void {
     this.coordinator = name;
+    if (rank) {
+      this.rank = rank;
+    } else if (!name) {
+      this.rank = 0;
+    }
   }
 }
 
@@ -640,7 +650,13 @@ async function main() {
         if (topic === "servers") {
           const coordinator = String(payload["coordinator"] ?? "").trim();
           if (coordinator) {
-            coordinatorState.set(coordinator);
+            const current = coordinatorState.get();
+            const currentRank = coordinatorState.getRank() || directory.rankOf(current);
+            const coordinatorRank = Number(payload["coordinator_rank"] ?? 0) || directory.rankOf(coordinator);
+            if (current && currentRank && coordinatorRank && coordinatorRank < currentRank) {
+              continue;
+            }
+            coordinatorState.set(coordinator, coordinatorRank);
             console.log(`[SERVER:${serverID}] COORD_SUB`, coordinator);
           }
           continue;
@@ -658,6 +674,7 @@ async function main() {
   })();
 
   const runElection = async (): Promise<boolean> => {
+    const previousCoordinator = coordinatorState.get();
     try {
       const rep = await referenceClient.request("list_servers", {}, false);
       if (rep["status"] === "ok") {
@@ -683,9 +700,15 @@ async function main() {
     }
 
     if (!okReceived) {
-      coordinatorState.set(serverID);
+      const knownCoordinator = coordinatorState.get();
+      const knownRank = directory.rankOf(knownCoordinator);
+      if (knownCoordinator && knownCoordinator !== previousCoordinator && knownRank > ownRank) {
+        return false;
+      }
+      coordinatorState.set(serverID, ownRank);
       const payload = pack({
         coordinator: serverID,
+        coordinator_rank: ownRank,
         timestamp: physicalClock.nowISO(),
         logical_clock: logicalClock.tick()
       });
@@ -693,9 +716,14 @@ async function main() {
       return true;
     }
 
+    const knownCoordinator = coordinatorState.get();
+    if (knownCoordinator && knownCoordinator !== previousCoordinator) {
+      coordinatorState.set(knownCoordinator, coordinatorState.getRank() || directory.rankOf(knownCoordinator));
+      return false;
+    }
     const names = directory.names();
     const best = names.sort((a, b) => directory.rankOf(b) - directory.rankOf(a))[0];
-    coordinatorState.set(best ?? "");
+    coordinatorState.set(best ?? "", best ? directory.rankOf(best) : 0);
     return false;
   };
 
@@ -718,6 +746,20 @@ async function main() {
     void triggerElection();
   });
   void coordServer.start();
+
+  setInterval(() => {
+    void (async () => {
+      serverRank = await sendHeartbeat(referenceClient, serverID, serverRank);
+      try {
+        const rep = await referenceClient.request("list_servers", {}, false);
+        if (rep["status"] === "ok") {
+          directory.update(rep["servers"]);
+        }
+      } catch {
+        // keep existing directory on transient reference errors
+      }
+    })();
+  }, 10000);
 
   await triggerElection();
 
@@ -763,6 +805,7 @@ async function main() {
       const coordClient = new CoordinatorClient(coordAddr, serverID, logicalClock, physicalClock);
       const synced = await coordClient.requestClock();
       if (!synced) {
+        coordinatorState.set("");
         await triggerElection();
       }
     }
